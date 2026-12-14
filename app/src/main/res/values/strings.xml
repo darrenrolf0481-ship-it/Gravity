@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">GravityLink</string>
+    <string name="nav_connect">Connect</string>
+    <string name="nav_agent">Agent</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_shell">Shell</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Probing…</string>
+    <string name="status_offline">Offline</string>
+    <string name="action_probe">Test Link</string>
+    <string name="action_open_termux">Open Termux</string>
+    <string name="action_copy_command">Copy Command</string>
+    <string name="action_view_script">Inspect Bridge Script</string>
+    <string name="action_add_profile">New Profile</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_new_file">New File</string>
+    <string name="action_ask_agent">Ask Antigravity</string>
+    <string name="hint_agent_prompt">Instruct Antigravity (agy) in your Ubuntu workspace…</string>
+    <string name="hint_shell_command">Run command in PRoot Ubuntu…</string>
+    <string name="cd_hero_banner">GravityLink orbital telemetry banner</string>
+    <string name="cd_back">Navigate back</string>
+</resources>

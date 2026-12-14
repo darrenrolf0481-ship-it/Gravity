@@ -1,0 +1,659 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AgentMessageEntity
+import com.example.data.local.CommandSnippetEntity
+import com.example.data.local.ConnectionProfile
+import com.example.data.local.GravityDatabase
+import com.example.data.local.TerminalLogEntity
+import com.example.data.network.BridgeClient
+import com.example.data.network.BridgeResult
+import com.example.data.network.BridgeScriptGenerator
+import com.example.data.network.FileEntry
+import com.example.data.network.HealthResponse
+import com.example.data.repository.GravityRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+sealed interface ConnectionStatus {
+    data class Offline(val reason: String? = null) : ConnectionStatus
+    data object Connecting : ConnectionStatus
+    data class Connected(val health: HealthResponse, val latencyMs: Long) : ConnectionStatus
+}
+
+data class CodeEditorState(
+    val isOpen: Boolean = false,
+    val filePath: String = "",
+    val fileName: String = "",
+    val language: String = "text",
+    val content: String = "",
+    val originalContent: String = "",
+    val isLoading: Boolean = false,
+    val isSaving: Boolean = false,
+    val error: String? = null
+) {
+    val hasUnsavedChanges: Boolean get() = content != originalContent
+}
+
+enum class AgentMode(val key: String, val label: String) {
+    CODE("code", "Code"),
+    PLAN("plan", "Plan"),
+    EXPLAIN("explain", "Explain"),
+    REVIEW("review", "Review"),
+    RAW("raw", "Raw CLI")
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class GravityViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = GravityDatabase.getInstance(application)
+    private val repository = GravityRepository(
+        profileDao = database.profileDao(),
+        agentMessageDao = database.agentMessageDao(),
+        terminalLogDao = database.terminalLogDao(),
+        snippetDao = database.snippetDao(),
+        bridgeClient = BridgeClient()
+    )
+
+    val profiles: StateFlow<List<ConnectionProfile>> = repository.profiles
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeProfile: StateFlow<ConnectionProfile?> = repository.activeProfile
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val snippets: StateFlow<List<CommandSnippetEntity>> = repository.snippets
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val agentMessages: StateFlow<List<AgentMessageEntity>> = activeProfile
+        .flatMapLatest { profile ->
+            if (profile != null) repository.observeAgentMessages(profile.id) else flowOf(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val terminalLogs: StateFlow<List<TerminalLogEntity>> = activeProfile
+        .flatMapLatest { profile ->
+            if (profile != null) repository.observeTerminalLogs(profile.id) else flowOf(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _connectionStatus = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Offline())
+    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+
+    private val _currentCwd = MutableStateFlow("/root/workspace")
+    val currentCwd: StateFlow<String> = _currentCwd.asStateFlow()
+
+    private val _selectedAgentMode = MutableStateFlow(AgentMode.CODE)
+    val selectedAgentMode: StateFlow<AgentMode> = _selectedAgentMode.asStateFlow()
+
+    private val _agentExtraArgs = MutableStateFlow("")
+    val agentExtraArgs: StateFlow<String> = _agentExtraArgs.asStateFlow()
+
+    private val _agentDraftPrompt = MutableStateFlow("")
+    val agentDraftPrompt: StateFlow<String> = _agentDraftPrompt.asStateFlow()
+
+    private val _isAgentRunning = MutableStateFlow(false)
+    val isAgentRunning: StateFlow<Boolean> = _isAgentRunning.asStateFlow()
+
+    private val _isShellRunning = MutableStateFlow(false)
+    val isShellRunning: StateFlow<Boolean> = _isShellRunning.asStateFlow()
+
+    private val _fileTree = MutableStateFlow(FileTreeState())
+    val fileTree: StateFlow<FileTreeState> = _fileTree.asStateFlow()
+
+    private val _codeEditor = MutableStateFlow(CodeEditorState())
+    val codeEditor: StateFlow<CodeEditorState> = _codeEditor.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            repository.ensureDefaultsSeeded()
+        }
+        viewModelScope.launch {
+            activeProfile.collect { profile ->
+                if (profile != null) {
+                    val ws = profile.workspacePath.ifBlank { "/root/workspace" }
+                    _currentCwd.value = ws
+                    _fileTree.update { it.copy(rootPath = ws) }
+                }
+            }
+        }
+    }
+
+    fun consumeSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    fun showMessage(msg: String) {
+        _snackbarMessage.value = msg
+    }
+
+    fun probeConnection() {
+        val profile = activeProfile.value ?: return
+        viewModelScope.launch {
+            _connectionStatus.value = ConnectionStatus.Connecting
+            when (val res = repository.probeHealth(profile)) {
+                is BridgeResult.Success -> {
+                    val health = res.data.health
+                    _connectionStatus.value = ConnectionStatus.Connected(health, res.data.latencyMs)
+                    repository.markConnectedNow(profile.id)
+                    val ws = health.workspace.ifBlank { profile.workspacePath }
+                    _currentCwd.value = ws
+                    loadWorkspaceTree(ws)
+                    val agyTag = if (health.agyAvailable) "Antigravity ready" else "agy CLI not in PATH"
+                    showMessage("Connected to ${health.distro} (${res.data.latencyMs}ms) • $agyTag")
+                }
+                is BridgeResult.Failure -> {
+                    _connectionStatus.value = ConnectionStatus.Offline(res.message)
+                    showMessage(res.message)
+                }
+            }
+        }
+    }
+
+    fun selectProfile(profile: ConnectionProfile) {
+        viewModelScope.launch {
+            repository.selectProfile(profile.id)
+            _connectionStatus.value = ConnectionStatus.Offline()
+            _currentCwd.value = profile.workspacePath
+            _fileTree.value = FileTreeState(rootPath = profile.workspacePath)
+            _codeEditor.value = CodeEditorState()
+        }
+    }
+
+    fun saveProfile(profile: ConnectionProfile, setAsActive: Boolean = true) {
+        viewModelScope.launch {
+            repository.saveProfile(profile, setAsActive = setAsActive)
+            showMessage("Saved profile \"${profile.name}\"")
+        }
+    }
+
+    fun deleteProfile(profile: ConnectionProfile) {
+        viewModelScope.launch {
+            if (profiles.value.size <= 1) {
+                showMessage("At least one connection profile is required")
+                return@launch
+            }
+            repository.deleteProfile(profile.id)
+            val remaining = profiles.value.firstOrNull { it.id != profile.id }
+            if (profile.isActive && remaining != null) {
+                repository.selectProfile(remaining.id)
+            }
+            showMessage("Deleted \"${profile.name}\"")
+        }
+    }
+
+    fun rotateToken(profile: ConnectionProfile) {
+        viewModelScope.launch {
+            val updated = profile.copy(authToken = BridgeScriptGenerator.generateSecureToken())
+            repository.saveProfile(updated, setAsActive = profile.isActive)
+            showMessage("Generated new Bearer token — restart bridge with updated command")
+        }
+    }
+
+    fun setAgentMode(mode: AgentMode) {
+        _selectedAgentMode.value = mode
+    }
+
+    fun setAgentExtraArgs(args: String) {
+        _agentExtraArgs.value = args
+    }
+
+    fun setAgentDraftPrompt(draft: String) {
+        _agentDraftPrompt.value = draft
+    }
+
+    fun sendAgentPrompt(rawPrompt: String) {
+        val prompt = rawPrompt.trim()
+        val profile = activeProfile.value ?: return
+        if (prompt.isBlank() || _isAgentRunning.value) return
+
+        _agentDraftPrompt.value = ""
+        val mode = _selectedAgentMode.value
+        val cwd = _currentCwd.value.ifBlank { profile.workspacePath }
+        val extraArgs = _agentExtraArgs.value.trim()
+
+        viewModelScope.launch {
+            _isAgentRunning.value = true
+            repository.insertAgentMessage(
+                AgentMessageEntity(
+                    profileId = profile.id,
+                    role = "user",
+                    promptMode = mode.key,
+                    content = prompt,
+                    workingDir = cwd
+                )
+            )
+            val agentMsgId = repository.insertAgentMessage(
+                AgentMessageEntity(
+                    profileId = profile.id,
+                    role = "agent",
+                    promptMode = mode.key,
+                    content = "",
+                    commandExecuted = "${profile.agyCommand} …",
+                    workingDir = cwd
+                )
+            )
+
+            val stdoutBuf = StringBuilder()
+            val stderrBuf = StringBuilder()
+            var executedCmd = "${profile.agyCommand} -p ..."
+            var exitCode: Int? = null
+            var durationMs = 0L
+
+            val result = repository.streamAgyPrompt(
+                profile = profile,
+                prompt = prompt,
+                cwd = cwd,
+                mode = mode.key,
+                extraArgs = extraArgs
+            ) { event ->
+                when (event.type) {
+                    "meta" -> {
+                        if (event.command.isNotBlank()) executedCmd = event.command
+                    }
+                    "stdout" -> stdoutBuf.append(event.data)
+                    "stderr" -> stderrBuf.append(event.data)
+                    "done" -> {
+                        exitCode = event.exitCode
+                        durationMs = event.durationMs
+                    }
+                }
+                repository.updateAgentMessage(
+                    id = agentMsgId,
+                    content = stdoutBuf.toString(),
+                    stderr = stderrBuf.toString(),
+                    exitCode = exitCode,
+                    durationMs = durationMs,
+                    commandExecuted = executedCmd
+                )
+            }
+
+            if (result is BridgeResult.Failure) {
+                if (stderrBuf.isNotEmpty()) stderrBuf.append("\n")
+                stderrBuf.append(result.message)
+                repository.updateAgentMessage(
+                    id = agentMsgId,
+                    content = stdoutBuf.toString(),
+                    stderr = stderrBuf.toString(),
+                    exitCode = exitCode ?: -1,
+                    durationMs = durationMs,
+                    commandExecuted = executedCmd
+                )
+                if (_connectionStatus.value !is ConnectionStatus.Connected) {
+                    _connectionStatus.value = ConnectionStatus.Offline(result.message)
+                }
+            }
+            _isAgentRunning.value = false
+        }
+    }
+
+    fun stopAgentRun() {
+        repository.cancelAgentRun()
+        _isAgentRunning.value = false
+    }
+
+    fun clearAgentHistory() {
+        val profile = activeProfile.value ?: return
+        viewModelScope.launch {
+            repository.clearAgentMessages(profile.id)
+            showMessage("Cleared Antigravity session log")
+        }
+    }
+
+    fun loadWorkspaceTree(rootPath: String? = null) {
+        val profile = activeProfile.value ?: return
+        val targetRoot = (rootPath ?: _fileTree.value.rootPath).ifBlank { profile.workspacePath }
+        viewModelScope.launch {
+            _fileTree.update { it.copy(rootPath = targetRoot, isLoadingRoot = true, error = null) }
+            when (val res = repository.fetchTree(profile, targetRoot, depth = 2)) {
+                is BridgeResult.Success -> {
+                    val data = res.data
+                    val existingExpanded = _fileTree.value.expandedPaths
+                    val autoExpand = if (existingExpanded.isEmpty()) {
+                        data.directories[data.root]
+                            .orEmpty()
+                            .filter { it.isDir && it.name in setOf("src", "app", "lib", "pkg", "cmd") }
+                            .map { it.path }
+                            .toSet()
+                    } else {
+                        existingExpanded
+                    }
+                    _fileTree.update {
+                        it.copy(
+                            rootPath = data.root,
+                            parentPath = data.parent,
+                            childrenByPath = data.directories,
+                            expandedPaths = autoExpand,
+                            loadingPaths = emptySet(),
+                            isLoadingRoot = false,
+                            error = null
+                        )
+                    }
+                    _currentCwd.value = data.root
+                }
+                is BridgeResult.Failure -> {
+                    _fileTree.update {
+                        it.copy(isLoadingRoot = false, error = res.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleDirectoryExpanded(dirPath: String) {
+        val state = _fileTree.value
+        if (dirPath in state.expandedPaths) {
+            _fileTree.update { it.copy(expandedPaths = it.expandedPaths - dirPath) }
+            return
+        }
+        _fileTree.update { it.copy(expandedPaths = it.expandedPaths + dirPath) }
+        if (dirPath !in state.childrenByPath) {
+            fetchDirectoryChildren(dirPath)
+        }
+    }
+
+    fun refreshDirectoryNode(dirPath: String) {
+        fetchDirectoryChildren(dirPath)
+    }
+
+    private fun fetchDirectoryChildren(dirPath: String) {
+        val profile = activeProfile.value ?: return
+        viewModelScope.launch {
+            _fileTree.update { it.copy(loadingPaths = it.loadingPaths + dirPath, error = null) }
+            when (val res = repository.listFiles(profile, dirPath)) {
+                is BridgeResult.Success -> {
+                    _fileTree.update {
+                        it.copy(
+                            childrenByPath = it.childrenByPath + (res.data.path to res.data.entries),
+                            loadingPaths = it.loadingPaths - dirPath
+                        )
+                    }
+                }
+                is BridgeResult.Failure -> {
+                    _fileTree.update {
+                        it.copy(
+                            loadingPaths = it.loadingPaths - dirPath,
+                            error = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun expandAllLoaded() {
+        _fileTree.update { state ->
+            val allLoadedDirs = state.childrenByPath.values
+                .flatten()
+                .filter { it.isDir }
+                .map { it.path }
+                .toSet()
+            state.copy(expandedPaths = state.expandedPaths + allLoadedDirs)
+        }
+    }
+
+    fun collapseAll() {
+        _fileTree.update { it.copy(expandedPaths = emptySet()) }
+    }
+
+    fun setTreeSearchQuery(query: String) {
+        _fileTree.update { it.copy(searchQuery = query) }
+    }
+
+    fun toggleShowHiddenFiles() {
+        _fileTree.update { it.copy(showHidden = !it.showHidden) }
+    }
+
+    fun toggleSourceCodeOnly() {
+        _fileTree.update { it.copy(sourceCodeOnly = !it.sourceCodeOnly) }
+    }
+
+    fun togglePinFileForAgent(filePath: String) {
+        _fileTree.update { state ->
+            val next = if (filePath in state.pinnedContextPaths) {
+                state.pinnedContextPaths - filePath
+            } else {
+                state.pinnedContextPaths + filePath
+            }
+            state.copy(pinnedContextPaths = next)
+        }
+    }
+
+    fun clearPinnedFiles() {
+        _fileTree.update { it.copy(pinnedContextPaths = emptySet()) }
+    }
+
+    fun prepareAskAgentWithPinnedFiles(): Boolean {
+        val pinned = _fileTree.value.pinnedContextPaths.sorted()
+        if (pinned.isEmpty()) return false
+        val fileList = pinned.joinToString("\n") { "- $it" }
+        _agentDraftPrompt.value = "Analyze these workspace source files:\n$fileList\n\n"
+        _fileTree.update { it.copy(pinnedContextPaths = emptySet()) }
+        return true
+    }
+
+    fun openFile(entry: FileEntry) {
+        if (entry.isDir) {
+            toggleDirectoryExpanded(entry.path)
+            return
+        }
+        val profile = activeProfile.value ?: return
+        _fileTree.update { it.copy(selectedFilePath = entry.path) }
+        viewModelScope.launch {
+            _codeEditor.value = CodeEditorState(
+                isOpen = true,
+                filePath = entry.path,
+                fileName = entry.name,
+                isLoading = true
+            )
+            when (val res = repository.readFile(profile, entry.path)) {
+                is BridgeResult.Success -> {
+                    _codeEditor.value = CodeEditorState(
+                        isOpen = true,
+                        filePath = res.data.path,
+                        fileName = entry.name,
+                        language = res.data.language,
+                        content = res.data.content,
+                        originalContent = res.data.content,
+                        isLoading = false
+                    )
+                }
+                is BridgeResult.Failure -> {
+                    _codeEditor.update { it.copy(isLoading = false, error = res.message) }
+                    showMessage(res.message)
+                }
+            }
+        }
+    }
+
+    fun updateEditorContent(newContent: String) {
+        _codeEditor.update { it.copy(content = newContent) }
+    }
+
+    fun saveOpenFile() {
+        val profile = activeProfile.value ?: return
+        val editor = _codeEditor.value
+        if (!editor.isOpen || editor.isSaving) return
+        viewModelScope.launch {
+            _codeEditor.update { it.copy(isSaving = true, error = null) }
+            when (val res = repository.saveFile(profile, editor.filePath, editor.content)) {
+                is BridgeResult.Success -> {
+                    _codeEditor.update {
+                        it.copy(isSaving = false, originalContent = it.content)
+                    }
+                    showMessage("Saved ${editor.fileName} to PRoot Ubuntu")
+                }
+                is BridgeResult.Failure -> {
+                    _codeEditor.update { it.copy(isSaving = false, error = res.message) }
+                    showMessage(res.message)
+                }
+            }
+        }
+    }
+
+    fun closeEditor() {
+        _codeEditor.value = CodeEditorState()
+    }
+
+    fun createFileOrFolder(parentDir: String, name: String, isDir: Boolean) {
+        val profile = activeProfile.value ?: return
+        val cleanName = name.trim().trim('/')
+        if (cleanName.isBlank()) return
+        val base = parentDir.ifBlank { _fileTree.value.rootPath }.trimEnd('/')
+        val fullPath = "$base/$cleanName"
+        viewModelScope.launch {
+            when (val res = repository.createEntry(profile, fullPath, isDir)) {
+                is BridgeResult.Success -> {
+                    showMessage("Created $cleanName")
+                    _fileTree.update { it.copy(expandedPaths = it.expandedPaths + base) }
+                    if (base == _fileTree.value.rootPath) {
+                        loadWorkspaceTree(base)
+                    } else {
+                        fetchDirectoryChildren(base)
+                    }
+                }
+                is BridgeResult.Failure -> showMessage(res.message)
+            }
+        }
+    }
+
+    fun deleteEntry(entry: FileEntry) {
+        val profile = activeProfile.value ?: return
+        val parentDir = entry.path.substringBeforeLast('/', _fileTree.value.rootPath).ifBlank { "/" }
+        viewModelScope.launch {
+            when (val res = repository.deleteEntry(profile, entry.path)) {
+                is BridgeResult.Success -> {
+                    showMessage("Deleted ${entry.name}")
+                    if (_codeEditor.value.filePath == entry.path) {
+                        _codeEditor.value = CodeEditorState()
+                    }
+                    _fileTree.update {
+                        it.copy(
+                            pinnedContextPaths = it.pinnedContextPaths - entry.path,
+                            selectedFilePath = if (it.selectedFilePath == entry.path) null else it.selectedFilePath
+                        )
+                    }
+                    if (parentDir == _fileTree.value.rootPath) {
+                        loadWorkspaceTree(parentDir)
+                    } else {
+                        fetchDirectoryChildren(parentDir)
+                    }
+                }
+                is BridgeResult.Failure -> showMessage(res.message)
+            }
+        }
+    }
+
+    fun prepareAskAgentAboutFile(filePath: String) {
+        _agentDraftPrompt.value = "Inspect $filePath and suggest improvements or fix any bugs."
+        _codeEditor.value = CodeEditorState()
+    }
+
+    fun runShellCommand(rawCommand: String) {
+        val cmd = rawCommand.trim()
+        val profile = activeProfile.value ?: return
+        if (cmd.isBlank() || _isShellRunning.value) return
+        val cwd = _currentCwd.value.ifBlank { profile.workspacePath }
+
+        viewModelScope.launch {
+            _isShellRunning.value = true
+            val logId = repository.insertTerminalLog(
+                TerminalLogEntity(
+                    profileId = profile.id,
+                    command = cmd,
+                    stdout = "",
+                    stderr = "",
+                    exitCode = 0,
+                    workingDir = cwd,
+                    durationMs = 0
+                )
+            )
+            val stdoutBuf = StringBuilder()
+            val stderrBuf = StringBuilder()
+            var exitCode = 0
+            var durationMs = 0L
+            var newCwd = cwd
+
+            val result = repository.streamShellCommand(
+                profile = profile,
+                command = cmd,
+                cwd = cwd
+            ) { event ->
+                when (event.type) {
+                    "stdout" -> stdoutBuf.append(event.data)
+                    "stderr" -> stderrBuf.append(event.data)
+                    "done" -> {
+                        exitCode = event.exitCode ?: 0
+                        durationMs = event.durationMs
+                        if (!event.cwd.isNullOrBlank()) {
+                            newCwd = event.cwd
+                            _currentCwd.value = newCwd
+                        }
+                    }
+                }
+                repository.updateTerminalLog(
+                    id = logId,
+                    stdout = stdoutBuf.toString(),
+                    stderr = stderrBuf.toString(),
+                    exitCode = exitCode,
+                    workingDir = newCwd,
+                    durationMs = durationMs
+                )
+            }
+
+            if (result is BridgeResult.Failure) {
+                if (stderrBuf.isNotEmpty()) stderrBuf.append("\n")
+                stderrBuf.append(result.message)
+                repository.updateTerminalLog(
+                    id = logId,
+                    stdout = stdoutBuf.toString(),
+                    stderr = stderrBuf.toString(),
+                    exitCode = -1,
+                    workingDir = newCwd,
+                    durationMs = durationMs
+                )
+            }
+            _isShellRunning.value = false
+        }
+    }
+
+    fun stopShellRun() {
+        repository.cancelShellRun()
+        _isShellRunning.value = false
+    }
+
+    fun clearShellLogs() {
+        val profile = activeProfile.value ?: return
+        viewModelScope.launch {
+            repository.clearTerminalLogs(profile.id)
+            showMessage("Cleared terminal history")
+        }
+    }
+
+    fun addSnippet(label: String, command: String, category: String) {
+        if (label.isBlank() || command.isBlank()) return
+        viewModelScope.launch {
+            repository.addSnippet(label.trim(), command.trim(), category.trim().ifBlank { "Ubuntu" })
+            showMessage("Saved snippet \"$label\"")
+        }
+    }
+
+    fun deleteSnippet(snippet: CommandSnippetEntity) {
+        viewModelScope.launch {
+            repository.deleteSnippet(snippet.id)
+            showMessage("Removed snippet \"${snippet.label}\"")
+        }
+    }
+}

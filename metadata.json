@@ -1,0 +1,6 @@
+{
+  "name": "GravityLink",
+  "description": "Local coding workspace connecting Android to Termux PRoot Ubuntu and Antigravity CLI",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
