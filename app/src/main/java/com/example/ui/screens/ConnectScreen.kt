@@ -37,8 +37,12 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Launch
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +75,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -88,14 +94,18 @@ import com.example.ui.theme.CodeSmallTextStyle
 fun ConnectScreen(
     profiles: List<ConnectionProfile>,
     activeProfile: ConnectionProfile?,
+    bridgeSessionToken: String,
     connectionStatus: ConnectionStatus,
+    onBridgeSessionTokenChange: (String) -> Unit,
     onProbeConnection: () -> Unit,
+    onRevokeBridgeSession: () -> Unit,
+    onResetBridgeBreaker: () -> Unit,
     onSelectProfile: (ConnectionProfile) -> Unit,
     onSaveProfile: (ConnectionProfile) -> Unit,
     onDeleteProfile: (ConnectionProfile) -> Unit,
-    onRotateToken: (ConnectionProfile) -> Unit,
     onShowMessage: (String) -> Unit,
     onOpenAgentTab: () -> Unit,
+    agentGatewayPanel: @Composable () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -119,7 +129,10 @@ fun ConnectScreen(
                 ConnectionHeroCard(
                     activeProfile = activeProfile,
                     status = connectionStatus,
+                    hasSessionToken = BridgeScriptGenerator.isValidSessionToken(bridgeSessionToken),
                     onProbe = onProbeConnection,
+                    onRevoke = onRevokeBridgeSession,
+                    onResetBreaker = onResetBridgeBreaker,
                     onOpenTermux = {
                         val launched = launchTermux(context)
                         if (!launched) {
@@ -130,10 +143,16 @@ fun ConnectScreen(
                 )
             }
 
+            item(key = "local_agent_gateway") {
+                agentGatewayPanel()
+            }
+
             if (activeProfile != null) {
                 item(key = "bridge_setup") {
                     BridgeSetupCard(
                         profile = activeProfile,
+                        bridgeSessionToken = bridgeSessionToken,
+                        onBridgeSessionTokenChange = onBridgeSessionTokenChange,
                         selectedTab = setupTabIndex,
                         onSelectTab = { setupTabIndex = it },
                         onCopy = { label, text ->
@@ -141,7 +160,7 @@ fun ConnectScreen(
                             onShowMessage("Copied $label to clipboard")
                         },
                         onInspectScript = { showScriptDialog = true },
-                        onRotateToken = { onRotateToken(activeProfile) }
+                        onRevokeSession = onRevokeBridgeSession
                     )
                 }
             }
@@ -265,7 +284,10 @@ fun ConnectScreen(
 private fun ConnectionHeroCard(
     activeProfile: ConnectionProfile?,
     status: ConnectionStatus,
+    hasSessionToken: Boolean,
     onProbe: () -> Unit,
+    onRevoke: () -> Unit,
+    onResetBreaker: () -> Unit,
     onOpenTermux: () -> Unit,
     onOpenAgent: () -> Unit
 ) {
@@ -400,6 +422,39 @@ private fun ConnectionHeroCard(
                                     contentColor = MaterialTheme.colorScheme.primary
                                 )
                             }
+                            if (status.health.tokenScope.isNotBlank()) {
+                                StatusPill(
+                                    text = "Scope: ${status.health.tokenScope}",
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (status.health.ttlTotalSec > 0) {
+                                val remMin = status.health.ttlRemainingSec / 60
+                                val remSec = status.health.ttlRemainingSec % 60
+                                StatusPill(
+                                    text = "TTL %02d:%02d".format(remMin, remSec),
+                                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                            StatusPill(
+                                text = if (status.health.breakerTripped) {
+                                    "BREAKER TRIPPED"
+                                } else {
+                                    "Turns ${status.health.turnsUsed}/${status.health.maxTurns}"
+                                },
+                                containerColor = if (status.health.breakerTripped) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                contentColor = if (status.health.breakerTripped) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
                         }
                     }
                     is ConnectionStatus.Offline -> {
@@ -481,6 +536,49 @@ private fun ConnectionHeroCard(
                         }
                     }
                 }
+                if (status is ConnectionStatus.Connected || hasSessionToken) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onRevoke,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("revoke_bridge_session_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Revoke & Kill Bridge")
+                        }
+                        if (status is ConnectionStatus.Connected && status.health.breakerTripped) {
+                            OutlinedButton(
+                                onClick = onResetBreaker,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .testTag("reset_bridge_breaker_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.RestartAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Reset Breaker")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -489,12 +587,15 @@ private fun ConnectionHeroCard(
 @Composable
 private fun BridgeSetupCard(
     profile: ConnectionProfile,
+    bridgeSessionToken: String,
+    onBridgeSessionTokenChange: (String) -> Unit,
     selectedTab: Int,
     onSelectTab: (Int) -> Unit,
     onCopy: (String, String) -> Unit,
     onInspectScript: () -> Unit,
-    onRotateToken: () -> Unit
+    onRevokeSession: () -> Unit
 ) {
+    var revealToken by remember { mutableStateOf(false) }
     val termuxStartCmd = remember(profile) {
         BridgeScriptGenerator.oneLineTermuxStartCommand(profile)
     }
@@ -549,7 +650,7 @@ private fun BridgeSetupCard(
             }
 
             Text(
-                text = "Paste this single command into Termux to start the authenticated Python 3 loopback bridge (zero extra packages required), then tap Test Link above.",
+                text = "Paste this command into Termux to launch the hardened loopback bridge (mutual HMAC-SHA256, workspace jail, loop guard). It mints an ephemeral 256-bit key in memory — paste that key below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -613,37 +714,65 @@ private fun BridgeSetupCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
+            OutlinedTextField(
+                value = bridgeSessionToken,
+                onValueChange = onBridgeSessionTokenChange,
+                label = { Text("Ephemeral Bridge Session Key (64 hex, memory-only)") },
+                placeholder = { Text("Paste key printed by agy_bridge.py") },
+                singleLine = true,
+                visualTransformation = if (revealToken) VisualTransformation.None else PasswordVisualTransformation(),
+                leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Key,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(15.dp)
+                        tint = if (BridgeScriptGenerator.isValidSessionToken(bridgeSessionToken)) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.tertiary
+                        }
                     )
+                },
+                trailingIcon = {
+                    IconButton(onClick = { revealToken = !revealToken }) {
+                        Icon(
+                            imageVector = if (revealToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (revealToken) "Hide key" else "Show key"
+                        )
+                    }
+                },
+                supportingText = {
                     Text(
-                        text = "Bearer: ${profile.authToken.take(8)}••••••••",
-                        style = CodeSmallTextStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = if (BridgeScriptGenerator.isValidSessionToken(bridgeSessionToken)) {
+                            "256-bit key loaded in memory only (never saved to SQLite)."
+                        } else {
+                            "Required for mutual HMAC-SHA256. Never passed on CLI or persisted."
+                        },
+                        style = MaterialTheme.typography.bodySmall
                     )
-                }
-                TextButton(
-                    onClick = onRotateToken,
-                    modifier = Modifier.testTag("rotate_token_button")
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("bridge_session_token_input")
+            )
+
+            if (bridgeSessionToken.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Rotate Token")
+                    TextButton(
+                        onClick = onRevokeSession,
+                        modifier = Modifier.testTag("setup_revoke_bridge_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Revoke & Clear Key", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
@@ -763,9 +892,6 @@ private fun ProfileEditorDialog(
     var distro by remember { mutableStateOf(initial?.distroName ?: "ubuntu") }
     var workspace by remember { mutableStateOf(initial?.workspacePath ?: "/root/workspace") }
     var agyCmd by remember { mutableStateOf(initial?.agyCommand ?: "agy") }
-    var token by remember {
-        mutableStateOf(initial?.authToken ?: BridgeScriptGenerator.generateSecureToken())
-    }
     var useHttps by remember { mutableStateOf(initial?.useHttps ?: false) }
 
     AlertDialog(
@@ -840,19 +966,10 @@ private fun ProfileEditorDialog(
                         .fillMaxWidth()
                         .testTag("profile_agy_input")
                 )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    label = { Text("Bearer Auth Token") },
-                    singleLine = true,
-                    trailingIcon = {
-                        IconButton(onClick = { token = BridgeScriptGenerator.generateSecureToken() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Generate token")
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("profile_token_input")
+                Text(
+                    text = "Session keys are ephemeral (256-bit) and never stored inside saved profiles.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -883,7 +1000,7 @@ private fun ProfileEditorDialog(
                             host = host.trim().ifBlank { "127.0.0.1" },
                             port = parsedPort,
                             useHttps = useHttps,
-                            authToken = token.trim(),
+                            authToken = "",
                             distroName = distro.trim().ifBlank { "ubuntu" },
                             workspacePath = workspace.trim().ifBlank { "/root/workspace" },
                             agyCommand = agyCmd.trim().ifBlank { "agy" },

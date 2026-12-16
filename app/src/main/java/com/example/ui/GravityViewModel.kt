@@ -11,8 +11,11 @@ import com.example.data.local.TerminalLogEntity
 import com.example.data.network.BridgeClient
 import com.example.data.network.BridgeResult
 import com.example.data.network.BridgeScriptGenerator
+import com.example.data.network.FileContentResponse
 import com.example.data.network.FileEntry
 import com.example.data.network.HealthResponse
+import com.example.data.network.SimpleStatusResponse
+import com.example.data.network.TreeResponse
 import com.example.data.repository.GravityRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +89,10 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /** Ephemeral 256-bit bridge session key held strictly in memory (never written to SQLite). */
+    private val _bridgeSessionToken = MutableStateFlow("")
+    val bridgeSessionToken: StateFlow<String> = _bridgeSessionToken.asStateFlow()
+
     private val _connectionStatus = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Offline())
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
@@ -131,6 +138,24 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    override fun onCleared() {
+        repository.cancelAllRuns()
+        _bridgeSessionToken.value = ""
+        super.onCleared()
+    }
+
+    fun hasActiveBridgeToken(): Boolean =
+        BridgeScriptGenerator.isValidSessionToken(_bridgeSessionToken.value)
+
+    fun setBridgeSessionToken(token: String) {
+        _bridgeSessionToken.value = token.trim()
+    }
+
+    fun clearBridgeSessionToken() {
+        _bridgeSessionToken.value = ""
+        _connectionStatus.value = ConnectionStatus.Offline("Session token cleared")
+    }
+
     fun consumeSnackbar() {
         _snackbarMessage.value = null
     }
@@ -141,9 +166,16 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     fun probeConnection() {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            val msg = "Paste the 64-hex ephemeral session key printed by agy_bridge.py first."
+            _connectionStatus.value = ConnectionStatus.Offline(msg)
+            showMessage(msg)
+            return
+        }
         viewModelScope.launch {
             _connectionStatus.value = ConnectionStatus.Connecting
-            when (val res = repository.probeHealth(profile)) {
+            when (val res = repository.probeHealth(profile, token)) {
                 is BridgeResult.Success -> {
                     val health = res.data.health
                     _connectionStatus.value = ConnectionStatus.Connected(health, res.data.latencyMs)
@@ -152,7 +184,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                     _currentCwd.value = ws
                     loadWorkspaceTree(ws)
                     val agyTag = if (health.agyAvailable) "Antigravity ready" else "agy CLI not in PATH"
-                    showMessage("Connected to ${health.distro} (${res.data.latencyMs}ms) • $agyTag")
+                    showMessage("Connected via mutual HMAC (${res.data.latencyMs}ms) • $agyTag")
                 }
                 is BridgeResult.Failure -> {
                     _connectionStatus.value = ConnectionStatus.Offline(res.message)
@@ -162,8 +194,58 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun revokeBridgeSession(reason: String = "user_revoked") {
+        viewModelScope.launch {
+            val msg = gatewayRevokeBridge(reason)
+            showMessage(msg)
+        }
+    }
+
+    suspend fun gatewayRevokeBridge(reason: String = "user_revoked"): String {
+        val profile = activeProfile.value
+        val token = _bridgeSessionToken.value
+        repository.cancelAllRuns()
+        _isAgentRunning.value = false
+        _isShellRunning.value = false
+        val message = if (profile != null && BridgeScriptGenerator.isValidSessionToken(token)) {
+            when (val res = repository.revokeSession(profile, token, reason)) {
+                is BridgeResult.Success -> {
+                    "Bridge session revoked (${res.data.killedProcesses} active process group(s) killed)"
+                }
+                is BridgeResult.Failure -> {
+                    "Local session token cleared (${res.message})"
+                }
+            }
+        } else {
+            "Local bridge session token cleared"
+        }
+        _bridgeSessionToken.value = ""
+        _connectionStatus.value = ConnectionStatus.Offline("Session revoked — restart agy_bridge.py for a new key")
+        return message
+    }
+
+    fun resetBridgeCircuitBreaker() {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            showMessage("No active bridge session key.")
+            return
+        }
+        viewModelScope.launch {
+            when (val res = repository.resetCircuitBreaker(profile, token)) {
+                is BridgeResult.Success -> {
+                    showMessage("Bridge circuit breaker reset")
+                    probeConnection()
+                }
+                is BridgeResult.Failure -> showMessage(res.message)
+            }
+        }
+    }
+
     fun selectProfile(profile: ConnectionProfile) {
         viewModelScope.launch {
+            repository.cancelAllRuns()
+            _bridgeSessionToken.value = ""
             repository.selectProfile(profile.id)
             _connectionStatus.value = ConnectionStatus.Offline()
             _currentCwd.value = profile.workspacePath
@@ -194,14 +276,6 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun rotateToken(profile: ConnectionProfile) {
-        viewModelScope.launch {
-            val updated = profile.copy(authToken = BridgeScriptGenerator.generateSecureToken())
-            repository.saveProfile(updated, setAsActive = profile.isActive)
-            showMessage("Generated new Bearer token — restart bridge with updated command")
-        }
-    }
-
     fun setAgentMode(mode: AgentMode) {
         _selectedAgentMode.value = mode
     }
@@ -225,7 +299,35 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         val extraArgs = _agentExtraArgs.value.trim()
 
         viewModelScope.launch {
-            _isAgentRunning.value = true
+            executeAgentPrompt(profile, prompt, mode, cwd, extraArgs)
+        }
+    }
+
+    suspend fun gatewayRunAgent(
+        prompt: String,
+        mode: AgentMode,
+        cwd: String
+    ): BridgeResult<AgentMessageEntity> {
+        val profile = activeProfile.value
+            ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return executeAgentPrompt(profile, prompt.trim(), mode, cwd, extraArgs = "")
+    }
+
+    private suspend fun executeAgentPrompt(
+        profile: ConnectionProfile,
+        prompt: String,
+        mode: AgentMode,
+        cwd: String,
+        extraArgs: String
+    ): BridgeResult<AgentMessageEntity> {
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            val msg = "No active bridge session key. Paste the ephemeral key on Connect."
+            showMessage(msg)
+            return BridgeResult.Failure(msg, code = 401, errorCode = "missing_token")
+        }
+        _isAgentRunning.value = true
+        try {
             repository.insertAgentMessage(
                 AgentMessageEntity(
                     profileId = profile.id,
@@ -254,6 +356,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
             val result = repository.streamAgyPrompt(
                 profile = profile,
+                sessionToken = token,
                 prompt = prompt,
                 cwd = cwd,
                 mode = mode.key,
@@ -291,10 +394,26 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                     durationMs = durationMs,
                     commandExecuted = executedCmd
                 )
-                if (_connectionStatus.value !is ConnectionStatus.Connected) {
+                if (result.code == 401 || _connectionStatus.value !is ConnectionStatus.Connected) {
                     _connectionStatus.value = ConnectionStatus.Offline(result.message)
                 }
+                return result
             }
+            return BridgeResult.Success(
+                AgentMessageEntity(
+                    id = agentMsgId,
+                    profileId = profile.id,
+                    role = "agent",
+                    promptMode = mode.key,
+                    content = stdoutBuf.toString(),
+                    commandExecuted = executedCmd,
+                    stderr = stderrBuf.toString(),
+                    exitCode = exitCode ?: 0,
+                    durationMs = durationMs,
+                    workingDir = cwd
+                )
+            )
+        } finally {
             _isAgentRunning.value = false
         }
     }
@@ -302,6 +421,22 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
     fun stopAgentRun() {
         repository.cancelAgentRun()
         _isAgentRunning.value = false
+        val profile = activeProfile.value
+        val token = _bridgeSessionToken.value
+        if (profile != null && BridgeScriptGenerator.isValidSessionToken(token)) {
+            viewModelScope.launch { repository.cancelBridgeProcesses(profile, token) }
+        }
+    }
+
+    fun cancelAllActiveRuns() {
+        repository.cancelAllRuns()
+        _isAgentRunning.value = false
+        _isShellRunning.value = false
+        val profile = activeProfile.value
+        val token = _bridgeSessionToken.value
+        if (profile != null && BridgeScriptGenerator.isValidSessionToken(token)) {
+            viewModelScope.launch { repository.cancelBridgeProcesses(profile, token) }
+        }
     }
 
     fun clearAgentHistory() {
@@ -312,12 +447,33 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    suspend fun gatewayFetchTree(rootPath: String, depth: Int = 2): BridgeResult<TreeResponse> {
+        val profile = activeProfile.value ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return repository.fetchTree(profile, _bridgeSessionToken.value, rootPath, depth)
+    }
+
+    suspend fun gatewayReadFile(path: String): BridgeResult<FileContentResponse> {
+        val profile = activeProfile.value ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return repository.readFile(profile, _bridgeSessionToken.value, path)
+    }
+
+    suspend fun gatewaySaveFile(path: String, content: String): BridgeResult<SimpleStatusResponse> {
+        val profile = activeProfile.value ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return repository.saveFile(profile, _bridgeSessionToken.value, path, content)
+    }
+
+    suspend fun gatewayDeleteFile(path: String): BridgeResult<SimpleStatusResponse> {
+        val profile = activeProfile.value ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return repository.deleteEntry(profile, _bridgeSessionToken.value, path, confirm = true)
+    }
+
     fun loadWorkspaceTree(rootPath: String? = null) {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         val targetRoot = (rootPath ?: _fileTree.value.rootPath).ifBlank { profile.workspacePath }
         viewModelScope.launch {
             _fileTree.update { it.copy(rootPath = targetRoot, isLoadingRoot = true, error = null) }
-            when (val res = repository.fetchTree(profile, targetRoot, depth = 2)) {
+            when (val res = repository.fetchTree(profile, token, targetRoot, depth = 2)) {
                 is BridgeResult.Success -> {
                     val data = res.data
                     val existingExpanded = _fileTree.value.expandedPaths
@@ -370,9 +526,10 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     private fun fetchDirectoryChildren(dirPath: String) {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         viewModelScope.launch {
             _fileTree.update { it.copy(loadingPaths = it.loadingPaths + dirPath, error = null) }
-            when (val res = repository.listFiles(profile, dirPath)) {
+            when (val res = repository.listFiles(profile, token, dirPath)) {
                 is BridgeResult.Success -> {
                     _fileTree.update {
                         it.copy(
@@ -450,6 +607,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         _fileTree.update { it.copy(selectedFilePath = entry.path) }
         viewModelScope.launch {
             _codeEditor.value = CodeEditorState(
@@ -458,7 +616,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                 fileName = entry.name,
                 isLoading = true
             )
-            when (val res = repository.readFile(profile, entry.path)) {
+            when (val res = repository.readFile(profile, token, entry.path)) {
                 is BridgeResult.Success -> {
                     _codeEditor.value = CodeEditorState(
                         isOpen = true,
@@ -484,11 +642,12 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     fun saveOpenFile() {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         val editor = _codeEditor.value
         if (!editor.isOpen || editor.isSaving) return
         viewModelScope.launch {
             _codeEditor.update { it.copy(isSaving = true, error = null) }
-            when (val res = repository.saveFile(profile, editor.filePath, editor.content)) {
+            when (val res = repository.saveFile(profile, token, editor.filePath, editor.content)) {
                 is BridgeResult.Success -> {
                     _codeEditor.update {
                         it.copy(isSaving = false, originalContent = it.content)
@@ -509,12 +668,13 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     fun createFileOrFolder(parentDir: String, name: String, isDir: Boolean) {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         val cleanName = name.trim().trim('/')
         if (cleanName.isBlank()) return
         val base = parentDir.ifBlank { _fileTree.value.rootPath }.trimEnd('/')
         val fullPath = "$base/$cleanName"
         viewModelScope.launch {
-            when (val res = repository.createEntry(profile, fullPath, isDir)) {
+            when (val res = repository.createEntry(profile, token, fullPath, isDir)) {
                 is BridgeResult.Success -> {
                     showMessage("Created $cleanName")
                     _fileTree.update { it.copy(expandedPaths = it.expandedPaths + base) }
@@ -531,9 +691,10 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteEntry(entry: FileEntry) {
         val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
         val parentDir = entry.path.substringBeforeLast('/', _fileTree.value.rootPath).ifBlank { "/" }
         viewModelScope.launch {
-            when (val res = repository.deleteEntry(profile, entry.path)) {
+            when (val res = repository.deleteEntry(profile, token, entry.path, confirm = true)) {
                 is BridgeResult.Success -> {
                     showMessage("Deleted ${entry.name}")
                     if (_codeEditor.value.filePath == entry.path) {
@@ -568,7 +729,29 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         val cwd = _currentCwd.value.ifBlank { profile.workspacePath }
 
         viewModelScope.launch {
-            _isShellRunning.value = true
+            executeShellCommand(profile, cmd, cwd)
+        }
+    }
+
+    suspend fun gatewayRunShell(command: String, cwd: String): BridgeResult<TerminalLogEntity> {
+        val profile = activeProfile.value
+            ?: return BridgeResult.Failure("No active connection profile", code = 400)
+        return executeShellCommand(profile, command.trim(), cwd)
+    }
+
+    private suspend fun executeShellCommand(
+        profile: ConnectionProfile,
+        cmd: String,
+        cwd: String
+    ): BridgeResult<TerminalLogEntity> {
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            val msg = "No active bridge session key. Paste the ephemeral key on Connect."
+            showMessage(msg)
+            return BridgeResult.Failure(msg, code = 401, errorCode = "missing_token")
+        }
+        _isShellRunning.value = true
+        try {
             val logId = repository.insertTerminalLog(
                 TerminalLogEntity(
                     profileId = profile.id,
@@ -588,6 +771,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
             val result = repository.streamShellCommand(
                 profile = profile,
+                sessionToken = token,
                 command = cmd,
                 cwd = cwd
             ) { event ->
@@ -624,7 +808,24 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                     workingDir = newCwd,
                     durationMs = durationMs
                 )
+                if (result.code == 401) {
+                    _connectionStatus.value = ConnectionStatus.Offline(result.message)
+                }
+                return result
             }
+            return BridgeResult.Success(
+                TerminalLogEntity(
+                    id = logId,
+                    profileId = profile.id,
+                    command = cmd,
+                    stdout = stdoutBuf.toString(),
+                    stderr = stderrBuf.toString(),
+                    exitCode = exitCode,
+                    workingDir = newCwd,
+                    durationMs = durationMs
+                )
+            )
+        } finally {
             _isShellRunning.value = false
         }
     }
@@ -632,6 +833,11 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
     fun stopShellRun() {
         repository.cancelShellRun()
         _isShellRunning.value = false
+        val profile = activeProfile.value
+        val token = _bridgeSessionToken.value
+        if (profile != null && BridgeScriptGenerator.isValidSessionToken(token)) {
+            viewModelScope.launch { repository.cancelBridgeProcesses(profile, token) }
+        }
     }
 
     fun clearShellLogs() {

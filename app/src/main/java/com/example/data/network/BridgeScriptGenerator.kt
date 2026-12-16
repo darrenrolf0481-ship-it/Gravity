@@ -1,15 +1,21 @@
 package com.example.data.network
 
-import android.util.Base64
 import com.example.data.local.ConnectionProfile
+import okio.ByteString.Companion.encodeUtf8
 import java.security.SecureRandom
 
 object BridgeScriptGenerator {
 
+    /** Generates a 256-bit (64 hex char) ephemeral session key. Never persist to SQLite. */
     fun generateSecureToken(): String {
-        val bytes = ByteArray(16)
+        val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun isValidSessionToken(token: String): Boolean {
+        val trimmed = token.trim()
+        return trimmed.length == 64 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
     }
 
     fun termuxPrereqCommand(distro: String): String =
@@ -18,28 +24,26 @@ object BridgeScriptGenerator {
     fun installAntigravityCommand(distro: String): String =
         "proot-distro login ${sanitizeShellToken(distro)} -- bash -lc \"apt update && apt install -y curl git python3 && curl -fsSL https://antigravity.google/cli/install.sh | bash\""
 
+    /**
+     * Generates a loopback-only Termux launcher.
+     * Security: never passes secrets via CLI args and never binds 0.0.0.0.
+     * The bridge mints two privilege-separated 256-bit revocable tokens (admin_cli + chat_read)
+     * with a 20-minute dead-man TTL and automatic tripwire shutdown + incident log dump.
+     */
     fun oneLineTermuxStartCommand(profile: ConnectionProfile): String {
-        val encoded = Base64.encodeToString(
-            pythonBridgeScript().toByteArray(Charsets.UTF_8),
-            Base64.NO_WRAP
-        )
+        val encoded = pythonBridgeScript().encodeUtf8().base64()
         val distro = sanitizeShellToken(profile.distroName)
-        val bindHost = if (profile.host == "127.0.0.1" || profile.host == "localhost") "127.0.0.1" else "0.0.0.0"
         val workspace = sanitizePath(profile.workspacePath)
-        val token = sanitizeShellToken(profile.authToken)
-        return "proot-distro login $distro -- bash -lc \"echo '$encoded' | base64 -d > ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host $bindHost --port ${profile.port} --token '$token' --workspace '$workspace' --distro '$distro'\""
+        val port = profile.port.coerceIn(1, 65535)
+        return "proot-distro login $distro -- bash -lc \"umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 1200\""
     }
 
     fun oneLineInsideUbuntuStartCommand(profile: ConnectionProfile): String {
-        val encoded = Base64.encodeToString(
-            pythonBridgeScript().toByteArray(Charsets.UTF_8),
-            Base64.NO_WRAP
-        )
+        val encoded = pythonBridgeScript().encodeUtf8().base64()
         val distro = sanitizeShellToken(profile.distroName)
-        val bindHost = if (profile.host == "127.0.0.1" || profile.host == "localhost") "127.0.0.1" else "0.0.0.0"
         val workspace = sanitizePath(profile.workspacePath)
-        val token = sanitizeShellToken(profile.authToken)
-        return "echo '$encoded' | base64 -d > ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host $bindHost --port ${profile.port} --token '$token' --workspace '$workspace' --distro '$distro'"
+        val port = profile.port.coerceIn(1, 65535)
+        return "umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 1200"
     }
 
     private fun sanitizeShellToken(input: String): String =
@@ -49,18 +53,37 @@ object BridgeScriptGenerator {
         input.trim().replace("'", "").ifBlank { "/root/workspace" }
 
     fun pythonBridgeScript(): String = """#!/usr/bin/env python3
-\"\"\"GravityLink Local Bridge for Termux PRoot Ubuntu + Antigravity CLI (agy).
+'''GravityLink Hardened Local Bridge for Termux PRoot Ubuntu + Antigravity CLI (agy).
+
 Zero external dependencies (Python 3 stdlib only).
-\"\"\"
+Security properties:
+- Loopback-only (127.0.0.1) unless --unsafe-allow-lan is explicitly passed.
+- Privilege-separated ephemeral 256-bit tokens:
+    * admin_cli: operator token (full jailed workspace + shell + revoke controls)
+    * chat_read: bridged chat lane token (strictly read + chat only; physically blocked with HTTP 403
+      from shell execution, file writes/deletes, and raw CLI mode)
+- Hard middleware revocation: instant HTTP 401 session_revoked / session_expired at router level,
+  cutting off queued and in-flight payloads cold + process-group SIGKILL.
+- Mutual HMAC-SHA256 challenge-response per request with single-use replay protection.
+- Dead-man's switch & short session TTL (default 1200s = 20m) + frequency-spike tripwire
+  that kills active process groups, dumps a mode-0600 sanitized incident review log, and shuts down.
+'''
 import argparse
+import collections
+import datetime
+import hashlib
 import hmac
 import json
 import os
 import platform
 import queue
+import re
+import secrets
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -68,6 +91,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 START_TIME = time.time()
+MAX_BODY_BYTES = 4 * 1024 * 1024
+NONCE_TTL_SECONDS = 30.0
+MAX_PENDING_NONCES = 256
+SAFE_BIN_RE = re.compile(r"^[a-zA-Z0-9._/@+-]+${'$'}")
+
+SCOPE_ADMIN = "admin_cli"
+SCOPE_CHAT = "chat_read"
+
 EXTRA_PATHS = [
     os.path.expanduser("~/.local/bin"),
     os.path.expanduser("~/.antigravity/bin"),
@@ -77,13 +108,21 @@ EXTRA_PATHS = [
     "/bin",
 ]
 
+
+def compute_key_id(key_bytes):
+    return hashlib.sha256(b"gravity-key-id:" + key_bytes).hexdigest()[:16]
+
+
 def build_env():
     env = os.environ.copy()
+    env.pop("GRAVITY_BRIDGE_TOKEN", None)
+    env.pop("GRAVITY_BRIDGE_CHAT_TOKEN", None)
     cur = env.get("PATH", "")
     parts = [p for p in EXTRA_PATHS if p not in cur.split(":")]
     env["PATH"] = ":".join(parts + [cur]) if cur else ":".join(parts)
     env["TERM"] = "xterm-256color"
     return env
+
 
 def detect_ubuntu_version():
     try:
@@ -94,7 +133,18 @@ def detect_ubuntu_version():
         pass
     return platform.platform()
 
+
+def validate_binary_name(agy_bin):
+    if not agy_bin or len(agy_bin) > 128:
+        return False
+    if ".." in agy_bin or any(ch.isspace() for ch in agy_bin):
+        return False
+    return bool(SAFE_BIN_RE.match(agy_bin))
+
+
 def detect_agy(agy_bin="agy"):
+    if not validate_binary_name(agy_bin):
+        return False, "", ""
     env = build_env()
     resolved = shutil.which(agy_bin, path=env["PATH"])
     if not resolved:
@@ -111,6 +161,7 @@ def detect_agy(agy_bin="agy"):
     except Exception:
         return True, "installed", resolved
 
+
 def detect_language(path_str):
     ext = Path(path_str).suffix.lower()
     return {
@@ -122,64 +173,615 @@ def detect_language(path_str):
         ".html": "html", ".css": "css", ".toml": "toml", ".sql": "sql",
     }.get(ext, "text")
 
-def make_handler(token, default_workspace, distro_name):
+
+def resolve_jailed(raw_path, workspace_root):
+    if not raw_path or "\x00" in raw_path:
+        return None
+    expanded = os.path.expanduser(raw_path)
+    p = Path(expanded)
+    if not p.is_absolute():
+        p = workspace_root / p
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return None
+    if resolved == workspace_root or workspace_root in resolved.parents:
+        return resolved
+    return None
+
+
+def kill_process_group(proc):
+    if proc is None:
+        return False
+    if proc.poll() is not None:
+        return False
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    deadline = time.time() + 0.3
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return True
+        time.sleep(0.03)
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        pass
+    return True
+
+
+class TokenSlot:
+    def __init__(self, scope, key_bytes):
+        self.scope = scope
+        self.key_bytes = key_bytes
+        self.key_id = compute_key_id(key_bytes)
+        self.revoked = False
+        self.revoke_reason = ""
+
+
+class SessionGuard:
+    def __init__(
+        self,
+        admin_key_bytes,
+        chat_key_bytes,
+        ttl_sec=1200,
+        max_turns=20,
+        burst_limit=5,
+        burst_window_sec=15,
+        failure_limit=3,
+        incident_dir=None,
+        auto_close_on_trip=True,
+        exit_on_expiry=True,
+    ):
+        self._lock = threading.Lock()
+        self._slots = {
+            SCOPE_ADMIN: TokenSlot(SCOPE_ADMIN, admin_key_bytes),
+            SCOPE_CHAT: TokenSlot(SCOPE_CHAT, chat_key_bytes),
+        }
+        self._key_id_map = {
+            self._slots[SCOPE_ADMIN].key_id: SCOPE_ADMIN,
+            self._slots[SCOPE_CHAT].key_id: SCOPE_CHAT,
+        }
+        self.created_at = time.time()
+        self.ttl_sec = max(1, int(ttl_sec))
+        self.expires_at = self.created_at + self.ttl_sec
+        self.expired = False
+        self.session_revoked = False
+        self.revoke_reason = ""
+        self._nonces = {}  # server_nonce_hex -> (client_nonce_bytes, scope, expires_at)
+        self._active_procs = set()
+        self._event_ring = collections.deque(maxlen=64)
+
+        self.max_turns = max(1, int(max_turns))
+        self.burst_limit = max(1, int(burst_limit))
+        self.burst_window_sec = max(1, int(burst_window_sec))
+        self.failure_limit = max(1, int(failure_limit))
+        self.turns_used = 0
+        self.consecutive_failures = 0
+        self.breaker_tripped = False
+        self.breaker_reason = ""
+        self._recent_turns = collections.deque()
+
+        self.incident_dir = Path(incident_dir) if incident_dir else Path(os.path.expanduser("~/.gravitylink/incidents"))
+        self.last_incident_log = ""
+        self.auto_close_on_trip = bool(auto_close_on_trip)
+        self.exit_on_expiry = bool(exit_on_expiry)
+        self._shutdown_cb = None
+
+    def set_shutdown_callback(self, cb):
+        with self._lock:
+            self._shutdown_cb = cb
+
+    def _schedule_shutdown(self, delay=0.25):
+        cb = self._shutdown_cb
+        if cb is None:
+            return
+        def _do():
+            time.sleep(delay)
+            try:
+                cb()
+            except Exception:
+                pass
+        threading.Thread(target=_do, daemon=True).start()
+
+    def record_audit(self, event, scope="", detail=""):
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._lock:
+            self._event_ring.append({
+                "ts": ts,
+                "event": str(event)[:64],
+                "scope": str(scope)[:32],
+                "detail": str(detail)[:240],
+            })
+
+    def dump_incident_log(self, trigger, reason, killed_procs=0):
+        ts_file = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe_trigger = re.sub(r"[^a-zA-Z0-9_-]", "_", trigger)[:40] or "incident"
+        with self._lock:
+            events = list(self._event_ring)
+            snap = self._snapshot_locked(time.time())
+        try:
+            self.incident_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.incident_dir, 0o700)
+            log_path = self.incident_dir / f"incident_{ts_file}_{safe_trigger}.log"
+            report = {
+                "trigger": trigger,
+                "reason": reason,
+                "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "pid": os.getpid(),
+                "killed_process_groups": killed_procs,
+                "guard_state": snap,
+                "recent_events": events,
+            }
+            fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, indent=2)
+                fh.write("\n")
+            with self._lock:
+                self.last_incident_log = str(log_path)
+            print(f"[GravityLink] INCIDENT LOG WRITTEN: {log_path}", flush=True)
+            return str(log_path)
+        except Exception as exc:
+            print(f"[GravityLink] Failed to write incident log: {exc}", file=sys.stderr, flush=True)
+            return ""
+
+    def _prune_nonces_locked(self, now):
+        expired = [k for k, (_, _, exp) in self._nonces.items() if exp <= now]
+        for k in expired:
+            del self._nonces[k]
+        while len(self._nonces) >= MAX_PENDING_NONCES:
+            oldest = next(iter(self._nonces))
+            del self._nonces[oldest]
+
+    def _prune_turns_locked(self, now):
+        cutoff = now - self.burst_window_sec
+        while self._recent_turns and self._recent_turns[0] < cutoff:
+            self._recent_turns.popleft()
+
+    def check_ttl_expiry(self):
+        now = time.time()
+        should_expire = False
+        with self._lock:
+            if not self.expired and now >= self.expires_at:
+                self.expired = True
+                self.session_revoked = True
+                self.revoke_reason = "session_ttl_expired"
+                for slot in self._slots.values():
+                    slot.revoked = True
+                    slot.revoke_reason = "session_ttl_expired"
+                    slot.key_bytes = b""
+                self._nonces.clear()
+                procs = list(self._active_procs)
+                self._active_procs.clear()
+                should_expire = True
+        if should_expire:
+            killed = sum(1 for p in procs if kill_process_group(p))
+            self.record_audit("ttl_expired", "system", f"TTL {self.ttl_sec}s expired; killed={killed}")
+            log_path = self.dump_incident_log("ttl_expired", f"Dead-man TTL ({self.ttl_sec}s) expired.", killed)
+            print(
+                f"[GravityLink] DEAD-MAN TTL EXPIRED ({self.ttl_sec}s); killed {killed} process group(s); log={log_path}",
+                flush=True,
+            )
+            if self.exit_on_expiry:
+                self._schedule_shutdown(delay=0.25)
+            return True
+        return self.expired
+
+    def is_scope_active(self, scope):
+        if self.check_ttl_expiry():
+            return False, "session_expired", "Session TTL expired."
+        with self._lock:
+            if self.session_revoked:
+                return False, "session_revoked", f"Session revoked ({self.revoke_reason})."
+            slot = self._slots.get(scope)
+            if slot is None or slot.revoked or not slot.key_bytes:
+                reason = slot.revoke_reason if slot else "unknown_scope"
+                return False, "session_revoked", f"Token revoked ({reason})."
+            return True, "", ""
+
+    def issue_challenge(self, client_nonce_hex, key_id_hex=None):
+        if self.check_ttl_expiry():
+            return None, ("session_expired", "Session TTL expired.")
+        try:
+            client_nonce = bytes.fromhex(client_nonce_hex)
+        except (TypeError, ValueError):
+            return None, ("invalid_nonce", "Invalid client_nonce.")
+        if len(client_nonce) != 32:
+            return None, ("invalid_nonce", "client_nonce must be 32 bytes (64 hex chars).")
+
+        with self._lock:
+            if self.expired:
+                return None, ("session_expired", "Session TTL expired.")
+            if self.session_revoked:
+                return None, ("session_revoked", "Session revoked.")
+
+            if key_id_hex:
+                scope = self._key_id_map.get(str(key_id_hex).strip().lower())
+                if scope is None:
+                    return None, ("unauthorized", "Unknown session key.")
+            else:
+                scope = SCOPE_ADMIN
+
+            slot = self._slots[scope]
+            if slot.revoked or not slot.key_bytes:
+                return None, ("session_revoked", f"Token '{scope}' revoked.")
+
+            now = time.time()
+            self._prune_nonces_locked(now)
+            server_nonce = secrets.token_bytes(32)
+            server_nonce_hex = server_nonce.hex()
+            self._nonces[server_nonce_hex] = (client_nonce, scope, now + NONCE_TTL_SECONDS)
+            proof = hmac.digest(slot.key_bytes, b"server" + client_nonce + server_nonce, "sha256").hex()
+            return {"server_nonce": server_nonce_hex, "server_proof": proof, "scope": scope}, None
+
+    def verify_request(self, client_nonce_hex, server_nonce_hex, client_proof_hex, method, target_path, body_bytes):
+        if self.check_ttl_expiry():
+            return None, ("session_expired", "Session TTL expired.")
+        if not client_nonce_hex or not server_nonce_hex or not client_proof_hex:
+            return None, ("unauthorized", "Missing mutual HMAC authentication headers.")
+        try:
+            client_nonce = bytes.fromhex(client_nonce_hex)
+            server_nonce = bytes.fromhex(server_nonce_hex)
+            client_proof = bytes.fromhex(client_proof_hex)
+        except ValueError:
+            return None, ("unauthorized", "Malformed HMAC authentication header.")
+        if len(client_nonce) != 32 or len(server_nonce) != 32 or len(client_proof) != 32:
+            return None, ("unauthorized", "Invalid HMAC authentication header length.")
+
+        with self._lock:
+            if self.expired:
+                return None, ("session_expired", "Session TTL expired.")
+            if self.session_revoked:
+                return None, ("session_revoked", "Session revoked.")
+            now = time.time()
+            self._prune_nonces_locked(now)
+            entry = self._nonces.pop(server_nonce_hex, None)
+            if entry is None:
+                return None, ("unauthorized", "Unknown, expired, or replayed server nonce.")
+            expected_cn, scope, exp = entry
+            slot = self._slots[scope]
+            if slot.revoked or not slot.key_bytes:
+                return None, ("session_revoked", f"Token '{scope}' revoked.")
+            if exp <= now or not hmac.compare_digest(client_nonce, expected_cn):
+                return None, ("unauthorized", "Nonce mismatch or expired.")
+            key = slot.key_bytes
+
+        body_sha = hashlib.sha256(body_bytes).hexdigest()
+        msg = b"client" + client_nonce + server_nonce + f"{method.upper()}\n{target_path}\n{body_sha}".encode("utf-8")
+        expected_proof = hmac.digest(key, msg, "sha256")
+        if not hmac.compare_digest(client_proof, expected_proof):
+            return None, ("unauthorized", "Invalid HMAC proof.")
+        return (key, client_nonce, server_nonce, scope), None
+
+    def response_proof(self, auth_ctx, status_code):
+        if not auth_ctx:
+            return ""
+        key, client_nonce, server_nonce, _scope = auth_ctx
+        return hmac.digest(
+            key,
+            b"response" + client_nonce + server_nonce + str(status_code).encode("utf-8"),
+            "sha256",
+        ).hex()
+
+    def register_proc(self, proc, scope):
+        with self._lock:
+            slot = self._slots.get(scope)
+            if self.expired or self.session_revoked or slot is None or slot.revoked:
+                kill_process_group(proc)
+                return False
+            self._active_procs.add(proc)
+            return True
+
+    def unregister_proc(self, proc):
+        with self._lock:
+            self._active_procs.discard(proc)
+
+    def kill_all_procs(self):
+        with self._lock:
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        return sum(1 for p in procs if kill_process_group(p))
+
+    def revoke_chat_token(self, reason="operator_yanked_chat"):
+        with self._lock:
+            slot = self._slots[SCOPE_CHAT]
+            slot.revoked = True
+            slot.revoke_reason = reason
+            slot.key_bytes = b""
+            # Purge pending nonces issued to chat_read
+            for k in [nk for nk, (_, sc, _) in self._nonces.items() if sc == SCOPE_CHAT]:
+                del self._nonces[k]
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        killed = sum(1 for p in procs if kill_process_group(p))
+        self.record_audit("chat_token_revoked", SCOPE_CHAT, f"reason={reason}; killed={killed}")
+        log_path = self.dump_incident_log("chat_token_revoked", reason, killed)
+        print(f"[GravityLink] CHAT TOKEN REVOKED ({reason}); killed {killed} process group(s).", flush=True)
+        return killed, log_path
+
+    def revoke(self, reason="revoked"):
+        with self._lock:
+            self.session_revoked = True
+            self.revoke_reason = reason
+            for slot in self._slots.values():
+                slot.revoked = True
+                slot.revoke_reason = reason
+                slot.key_bytes = b""
+            self._nonces.clear()
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        killed = sum(1 for p in procs if kill_process_group(p))
+        self.record_audit("session_revoked", "all", f"reason={reason}; killed={killed}")
+        log_path = self.dump_incident_log("session_revoked", reason, killed)
+        print(f"[GravityLink] SESSION REVOKED ({reason}); killed {killed} process group(s).", flush=True)
+        return killed, log_path
+
+    def check_and_record_turn(self, scope):
+        ok, err_code, err_msg = self.is_scope_active(scope)
+        if not ok:
+            return False, err_code, err_msg, ""
+        tripped_now = False
+        trip_reason = ""
+        trip_trigger = "circuit_breaker"
+        procs_to_kill = []
+        with self._lock:
+            now = time.time()
+            self._prune_turns_locked(now)
+            if self.breaker_tripped:
+                return False, "circuit_breaker_tripped", self.breaker_reason or "Circuit breaker tripped.", self.last_incident_log
+            if len(self._recent_turns) >= self.burst_limit:
+                self.breaker_tripped = True
+                self.breaker_reason = (
+                    f"Frequency spike tripwire ({self.burst_limit} turns in {self.burst_window_sec}s). "
+                    "Possible runaway agent loop."
+                )
+                trip_reason = self.breaker_reason
+                trip_trigger = "frequency_spike"
+                # Hard-revoke chat_read immediately on spike!
+                chat_slot = self._slots[SCOPE_CHAT]
+                chat_slot.revoked = True
+                chat_slot.revoke_reason = "frequency_spike_tripwire"
+                chat_slot.key_bytes = b""
+                procs_to_kill = list(self._active_procs)
+                self._active_procs.clear()
+                tripped_now = True
+            elif self.turns_used >= self.max_turns:
+                self.breaker_tripped = True
+                self.breaker_reason = f"Session turn budget exhausted ({self.turns_used}/{self.max_turns})."
+                trip_reason = self.breaker_reason
+                trip_trigger = "turn_budget_exhausted"
+                tripped_now = True
+            else:
+                self._recent_turns.append(now)
+                self.turns_used += 1
+                return True, "", "", ""
+
+        killed = sum(1 for p in procs_to_kill if kill_process_group(p))
+        self.record_audit(trip_trigger, scope, trip_reason)
+        log_path = self.dump_incident_log(trip_trigger, trip_reason, killed)
+        if tripped_now and trip_trigger == "frequency_spike" and self.auto_close_on_trip:
+            self._schedule_shutdown(delay=0.25)
+        return False, "circuit_breaker_tripped", trip_reason, log_path
+
+    def record_turn_outcome(self, exit_code, scope="", cancelled=False):
+        if cancelled:
+            return
+        tripped_now = False
+        trip_reason = ""
+        with self._lock:
+            if exit_code == 0:
+                self.consecutive_failures = 0
+            else:
+                self.consecutive_failures += 1
+                if self.consecutive_failures >= self.failure_limit and not self.breaker_tripped:
+                    self.breaker_tripped = True
+                    self.breaker_reason = (
+                        f"Consecutive failure limit reached ({self.consecutive_failures}/{self.failure_limit}). "
+                        "Execution paused to prevent retry spiral."
+                    )
+                    trip_reason = self.breaker_reason
+                    tripped_now = True
+        if tripped_now:
+            self.record_audit("failure_streak_trip", scope, trip_reason)
+            self.dump_incident_log("failure_streak_trip", trip_reason, 0)
+
+    def reset_breaker(self):
+        if self.check_ttl_expiry():
+            return False
+        with self._lock:
+            if self.session_revoked or self.expired:
+                return False
+            self.breaker_tripped = False
+            self.breaker_reason = ""
+            self.consecutive_failures = 0
+            self._recent_turns.clear()
+            if self.turns_used >= self.max_turns:
+                self.turns_used = 0
+            return True
+
+    def _snapshot_locked(self, now):
+        self._prune_turns_locked(now)
+        remaining = max(0, int(self.expires_at - now))
+        return {
+            "ttl_remaining_sec": remaining,
+            "ttl_total_sec": self.ttl_sec,
+            "chat_token_revoked": self._slots[SCOPE_CHAT].revoked,
+            "turns_used": self.turns_used,
+            "max_turns": self.max_turns,
+            "burst_count": len(self._recent_turns),
+            "burst_limit": self.burst_limit,
+            "burst_window_sec": self.burst_window_sec,
+            "consecutive_failures": self.consecutive_failures,
+            "failure_limit": self.failure_limit,
+            "breaker_tripped": self.breaker_tripped,
+            "breaker_reason": self.breaker_reason,
+            "active_processes": len(self._active_procs),
+            "session_revoked": self.session_revoked,
+            "last_incident_log": self.last_incident_log,
+        }
+
+    def snapshot(self, scope=""):
+        with self._lock:
+            snap = self._snapshot_locked(time.time())
+            if scope:
+                snap["token_scope"] = scope
+            return snap
+
+
+def make_handler(guard, workspace_root, distro_name):
+    default_workspace = str(workspace_root)
+
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
             print(f"[GravityLink] {self.address_string()} - {fmt % args}", flush=True)
 
-        def _check_auth(self):
-            if not token:
-                return True
-            hdr = self.headers.get("Authorization", "")
-            expected = f"Bearer {token}"
-            if hmac.compare_digest(hdr.encode(), expected.encode()):
-                return True
-            self._send_json(401, {"ok": False, "message": "Invalid Bearer token"})
-            return False
-
-        def _send_json(self, code, payload):
+        def _send_json(self, code, payload, auth_ctx=None):
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if auth_ctx is not None:
+                self.send_header("X-Gravity-Server-Response-Proof", guard.response_proof(auth_ctx, code))
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+        def _read_raw_body(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None, (400, {"ok": False, "error": "invalid_request", "message": "Invalid Content-Length"})
+            if length < 0 or length > MAX_BODY_BYTES:
+                return None, (413, {"ok": False, "error": "payload_too_large", "message": "Payload exceeds 4 MiB limit"})
+            return (self.rfile.read(length) if length > 0 else b""), None
+
+        def _authenticate(self, method, body_bytes):
+            auth_ctx, err = guard.verify_request(
+                self.headers.get("X-Gravity-Client-Nonce", ""),
+                self.headers.get("X-Gravity-Server-Nonce", ""),
+                self.headers.get("X-Gravity-Client-Proof", ""),
+                method,
+                self.path,
+                body_bytes,
+            )
+            if err is not None:
+                err_code, err_msg = err
+                self._send_json(401, {"ok": False, "error": err_code, "message": err_msg})
+                return None
+            return auth_ctx
+
+        def _require_admin(self, auth_ctx, endpoint_desc):
+            scope = auth_ctx[3]
+            if scope != SCOPE_ADMIN:
+                guard.record_audit("scope_denied", scope, f"Blocked {endpoint_desc}")
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "insufficient_scope",
+                        "message": f"Token scope '{scope}' is strictly read/chat only and cannot access {endpoint_desc}.",
+                    },
+                    auth_ctx,
+                )
+                return False
+            return True
+
+        def _parse_json(self, body_bytes, auth_ctx):
+            if not body_bytes:
+                return {}
+            try:
+                obj = json.loads(body_bytes.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    raise ValueError("Expected JSON object")
+                return obj
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "invalid_json", "message": "Expected JSON object"}, auth_ctx)
+                return None
 
         def _write_ndjson(self, obj):
             line = (json.dumps(obj) + "\n").encode("utf-8")
             self.wfile.write(line)
             self.wfile.flush()
 
-        def _stream_process(self, cmd_args, cwd, display_cmd, use_shell=False):
+        def _stream_process(self, cmd_args, cwd, display_cmd, timeout_sec, auth_ctx):
+            scope = auth_ctx[3]
+            allowed, err_code, breaker_msg, incident_log = guard.check_and_record_turn(scope)
+            if not allowed:
+                code = 401 if err_code in ("session_revoked", "session_expired") else 429
+                snap = guard.snapshot(scope)
+                self._send_json(
+                    code,
+                    {
+                        "ok": False,
+                        "error": err_code,
+                        "message": breaker_msg,
+                        "turns_used": snap["turns_used"],
+                        "max_turns": snap["max_turns"],
+                        "incident_log": incident_log or snap["last_incident_log"],
+                    },
+                    auth_ctx,
+                )
+                return
+
+            guard.record_audit("exec_start", scope, display_cmd[:180])
             start = time.time()
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self.send_header("X-Gravity-Server-Response-Proof", guard.response_proof(auth_ctx, 200))
             self.end_headers()
             self._write_ndjson({"type": "meta", "command": display_cmd, "cwd": cwd})
+
             try:
                 proc = subprocess.Popen(
                     cmd_args,
-                    cwd=cwd if os.path.isdir(cwd) else default_workspace,
+                    cwd=cwd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    shell=use_shell,
+                    shell=False,
+                    start_new_session=True,
                     env=build_env(),
                     text=True,
                     bufsize=1,
                 )
             except Exception as exc:
+                guard.record_turn_outcome(127, scope=scope)
                 self._write_ndjson({"type": "stderr", "data": str(exc) + "\n"})
                 self._write_ndjson({"type": "done", "exit_code": 127, "duration_ms": 0, "cwd": cwd})
                 return
+
+            if not guard.register_proc(proc, scope):
+                self._write_ndjson({"type": "stderr", "data": "Session revoked before start.\n"})
+                self._write_ndjson({"type": "done", "exit_code": 137, "duration_ms": 0, "cwd": cwd})
+                return
+
+            timed_out = threading.Event()
+            def _on_timeout():
+                timed_out.set()
+                kill_process_group(proc)
+
+            timer = threading.Timer(timeout_sec, _on_timeout)
+            timer.daemon = True
+            timer.start()
 
             q = queue.Queue()
             def reader(stream, kind):
@@ -187,7 +789,10 @@ def make_handler(token, default_workspace, distro_name):
                     for line in iter(stream.readline, ""):
                         q.put((kind, line))
                 finally:
-                    stream.close()
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
                     q.put((kind, None))
 
             t1 = threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True)
@@ -196,35 +801,59 @@ def make_handler(token, default_workspace, distro_name):
             t2.start()
 
             closed = 0
-            while closed < 2:
-                kind, data = q.get()
-                if data is None:
-                    closed += 1
-                else:
-                    try:
-                        self._write_ndjson({"type": kind, "data": data})
-                    except BrokenPipeError:
-                        proc.terminate()
+            cancelled = False
+            try:
+                while closed < 2:
+                    ok_now, _, _ = guard.is_scope_active(scope)
+                    if not ok_now:
+                        cancelled = True
+                        kill_process_group(proc)
                         return
-
-            exit_code = proc.wait()
-            dur_ms = int((time.time() - start) * 1000)
-            self._write_ndjson({
-                "type": "done",
-                "exit_code": exit_code,
-                "duration_ms": dur_ms,
-                "cwd": cwd,
-            })
+                    try:
+                        kind, data = q.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if data is None:
+                        closed += 1
+                    else:
+                        try:
+                            self._write_ndjson({"type": kind, "data": data})
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            cancelled = True
+                            kill_process_group(proc)
+                            return
+                exit_code = proc.wait()
+                dur_ms = int((time.time() - start) * 1000)
+                if timed_out.is_set():
+                    self._write_ndjson({"type": "stderr", "data": f"Command timed out after {timeout_sec}s.\n"})
+                    exit_code = 124
+                guard.record_turn_outcome(exit_code, scope=scope, cancelled=cancelled or guard.session_revoked)
+                try:
+                    self._write_ndjson({
+                        "type": "done",
+                        "exit_code": exit_code,
+                        "duration_ms": dur_ms,
+                        "cwd": cwd,
+                    })
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            finally:
+                timer.cancel()
+                guard.unregister_proc(proc)
+                if proc.poll() is None:
+                    kill_process_group(proc)
 
         def do_GET(self):
-            if not self._check_auth():
+            auth_ctx = self._authenticate("GET", b"")
+            if auth_ctx is None:
                 return
+            scope = auth_ctx[3]
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
 
             if parsed.path == "/health":
                 ok_agy, agy_ver, agy_path = detect_agy("agy")
-                self._send_json(200, {
+                payload = {
                     "status": "ok",
                     "distro": distro_name,
                     "ubuntu_version": detect_ubuntu_version(),
@@ -235,20 +864,27 @@ def make_handler(token, default_workspace, distro_name):
                     "hostname": platform.node(),
                     "uptime_seconds": int(time.time() - START_TIME),
                     "python_version": platform.python_version(),
-                })
+                }
+                payload.update(guard.snapshot(scope))
+                self._send_json(200, payload, auth_ctx)
                 return
 
             if parsed.path == "/files":
                 req_path = qs.get("path", [default_workspace])[0] or default_workspace
-                target = Path(os.path.expanduser(req_path)).resolve()
+                target = resolve_jailed(req_path, workspace_root)
+                if target is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
                 if not target.exists():
                     target.mkdir(parents=True, exist_ok=True)
                 if not target.is_dir():
-                    self._send_json(400, {"ok": False, "message": f"Not a directory: {target}"})
+                    self._send_json(400, {"ok": False, "message": f"Not a directory: {target}"}, auth_ctx)
                     return
                 entries = []
                 try:
                     for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                        if resolve_jailed(str(item), workspace_root) is None:
+                            continue
                         try:
                             st = item.stat()
                             entries.append({
@@ -261,20 +897,26 @@ def make_handler(token, default_workspace, distro_name):
                         except OSError:
                             continue
                 except PermissionError:
-                    self._send_json(403, {"ok": False, "message": f"Permission denied: {target}"})
+                    self._send_json(403, {"ok": False, "message": f"Permission denied: {target}"}, auth_ctx)
                     return
-                parent = str(target.parent) if str(target) != "/" else None
-                self._send_json(200, {"path": str(target), "parent": parent, "entries": entries})
+                parent = str(target.parent) if target != workspace_root else None
+                self._send_json(200, {"path": str(target), "parent": parent, "entries": entries}, auth_ctx)
                 return
 
             if parsed.path == "/tree":
                 req_path = qs.get("path", [default_workspace])[0] or default_workspace
-                max_depth = min(max(int(qs.get("depth", ["2"])[0]), 1), 4)
-                target = Path(os.path.expanduser(req_path)).resolve()
+                try:
+                    max_depth = min(max(int(qs.get("depth", ["2"])[0]), 1), 4)
+                except ValueError:
+                    max_depth = 2
+                target = resolve_jailed(req_path, workspace_root)
+                if target is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
                 if not target.exists():
                     target.mkdir(parents=True, exist_ok=True)
                 if not target.is_dir():
-                    self._send_json(400, {"ok": False, "message": f"Not a directory: {target}"})
+                    self._send_json(400, {"ok": False, "message": f"Not a directory: {target}"}, auth_ctx)
                     return
                 skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "build", "dist", ".gradle", "target"}
                 directories = {}
@@ -285,6 +927,8 @@ def make_handler(token, default_workspace, distro_name):
                     except OSError:
                         children = []
                     for item in children[:300]:
+                        if resolve_jailed(str(item), workspace_root) is None:
+                            continue
                         try:
                             st = item.stat()
                             is_d = item.is_dir()
@@ -301,18 +945,21 @@ def make_handler(token, default_workspace, distro_name):
                             continue
                     directories[str(cur_path)] = items
                 walk_dir(target, 1)
-                parent = str(target.parent) if str(target) != "/" else None
-                self._send_json(200, {"root": str(target), "parent": parent, "directories": directories})
+                parent = str(target.parent) if target != workspace_root else None
+                self._send_json(200, {"root": str(target), "parent": parent, "directories": directories}, auth_ctx)
                 return
 
             if parsed.path == "/file":
                 req_path = qs.get("path", [""])[0]
-                target = Path(os.path.expanduser(req_path)).resolve()
+                target = resolve_jailed(req_path, workspace_root)
+                if target is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
                 if not target.is_file():
-                    self._send_json(404, {"ok": False, "message": f"File not found: {target}"})
+                    self._send_json(404, {"ok": False, "message": f"File not found: {target}"}, auth_ctx)
                     return
                 if target.stat().st_size > 2 * 1024 * 1024:
-                    self._send_json(413, {"ok": False, "message": "File exceeds 2MB editor limit"})
+                    self._send_json(413, {"ok": False, "message": "File exceeds 2MB editor limit"}, auth_ctx)
                     return
                 content = target.read_text(encoding="utf-8", errors="replace")
                 self._send_json(200, {
@@ -320,126 +967,378 @@ def make_handler(token, default_workspace, distro_name):
                     "content": content,
                     "size": target.stat().st_size,
                     "language": detect_language(str(target)),
-                })
+                }, auth_ctx)
                 return
 
-            self._send_json(404, {"ok": False, "message": "Unknown endpoint"})
+            self._send_json(404, {"ok": False, "message": "Unknown endpoint"}, auth_ctx)
 
         def do_PUT(self):
-            if not self._check_auth():
+            raw_body, err = self._read_raw_body()
+            if err is not None:
+                self._send_json(err[0], err[1])
+                return
+            auth_ctx = self._authenticate("PUT", raw_body)
+            if auth_ctx is None:
+                return
+            if not self._require_admin(auth_ctx, "PUT /file"):
                 return
             parsed = urlparse(self.path)
             if parsed.path == "/file":
-                body = self._read_json()
-                target = Path(os.path.expanduser(body.get("path", ""))).resolve()
+                body = self._parse_json(raw_body, auth_ctx)
+                if body is None:
+                    return
+                target = resolve_jailed(body.get("path", ""), workspace_root)
+                if target is None or target == workspace_root:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(body.get("content", ""), encoding="utf-8")
-                self._send_json(200, {"ok": True, "message": "Saved", "path": str(target)})
+                target.write_text(str(body.get("content", "")), encoding="utf-8")
+                self._send_json(200, {"ok": True, "message": "Saved", "path": str(target)}, auth_ctx)
                 return
-            self._send_json(404, {"ok": False, "message": "Unknown endpoint"})
+            self._send_json(404, {"ok": False, "message": "Unknown endpoint"}, auth_ctx)
 
         def do_DELETE(self):
-            if not self._check_auth():
+            auth_ctx = self._authenticate("DELETE", b"")
+            if auth_ctx is None:
+                return
+            if not self._require_admin(auth_ctx, "DELETE /file"):
                 return
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             if parsed.path == "/file":
-                req_path = qs.get("path", [""])[0]
-                target = Path(os.path.expanduser(req_path)).resolve()
-                if not target.exists():
-                    self._send_json(404, {"ok": False, "message": "Path not found"})
+                confirm = qs.get("confirm", [""])[0].lower()
+                if confirm != "true":
+                    self._send_json(400, {"ok": False, "error": "confirmation_required", "message": "Explicit confirm=true required to delete"}, auth_ctx)
                     return
-                if target.is_dir():
+                req_path = qs.get("path", [""])[0]
+                target = resolve_jailed(req_path, workspace_root)
+                if target is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
+                if target == workspace_root:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Refusing to delete workspace root"}, auth_ctx)
+                    return
+                if not target.exists():
+                    self._send_json(404, {"ok": False, "message": "Path not found"}, auth_ctx)
+                    return
+                if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target)
                 else:
                     target.unlink()
-                self._send_json(200, {"ok": True, "message": "Deleted", "path": str(target)})
+                self._send_json(200, {"ok": True, "message": "Deleted", "path": str(target)}, auth_ctx)
                 return
-            self._send_json(404, {"ok": False, "message": "Unknown endpoint"})
+            self._send_json(404, {"ok": False, "message": "Unknown endpoint"}, auth_ctx)
 
         def do_POST(self):
-            if not self._check_auth():
+            raw_body, err = self._read_raw_body()
+            if err is not None:
+                self._send_json(err[0], err[1])
                 return
             parsed = urlparse(self.path)
-            body = self._read_json()
+
+            if parsed.path == "/auth/challenge":
+                try:
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "message": "Expected JSON object"})
+                    return
+                challenge, ch_err = guard.issue_challenge(
+                    body.get("client_nonce", ""),
+                    body.get("key_id"),
+                )
+                if ch_err is not None:
+                    err_code, err_msg = ch_err
+                    code = 401 if err_code in ("session_revoked", "session_expired", "unauthorized") else 400
+                    self._send_json(code, {"ok": False, "error": err_code, "message": err_msg})
+                    return
+                self._send_json(200, challenge)
+                return
+
+            auth_ctx = self._authenticate("POST", raw_body)
+            if auth_ctx is None:
+                return
+            scope = auth_ctx[3]
+            body = self._parse_json(raw_body, auth_ctx)
+            if body is None:
+                return
+
+            if parsed.path == "/session/revoke":
+                reason = str(body.get("reason", "api_revoke"))[:120]
+                killed, log_path = guard.revoke(reason)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "revoked": True,
+                        "killed_processes": killed,
+                        "incident_log": log_path,
+                        "message": f"Session revoked ({reason})",
+                    },
+                    auth_ctx,
+                )
+                return
+
+            if parsed.path == "/session/revoke-chat":
+                if not self._require_admin(auth_ctx, "POST /session/revoke-chat"):
+                    return
+                reason = str(body.get("reason", "operator_yanked_chat"))[:120]
+                killed, log_path = guard.revoke_chat_token(reason)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "revoked": True,
+                        "killed_processes": killed,
+                        "incident_log": log_path,
+                        "message": f"Chat token revoked ({reason})",
+                    },
+                    auth_ctx,
+                )
+                return
+
+            if parsed.path == "/session/reset-breaker":
+                if not self._require_admin(auth_ctx, "POST /session/reset-breaker"):
+                    return
+                if not guard.reset_breaker():
+                    self._send_json(401, {"ok": False, "error": "session_revoked", "message": "Session revoked or expired."}, auth_ctx)
+                    return
+                payload = {"ok": True, "message": "Circuit breaker reset."}
+                payload.update(guard.snapshot(scope))
+                self._send_json(200, payload, auth_ctx)
+                return
+
+            if parsed.path == "/exec/cancel":
+                killed = guard.kill_all_procs()
+                self._send_json(200, {"ok": True, "killed_processes": killed, "message": f"Stopped {killed} active process group(s)."}, auth_ctx)
+                return
 
             if parsed.path == "/file/create":
-                target = Path(os.path.expanduser(body.get("path", ""))).resolve()
+                if not self._require_admin(auth_ctx, "POST /file/create"):
+                    return
+                target = resolve_jailed(body.get("path", ""), workspace_root)
+                if target is None or target == workspace_root:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Path outside workspace jail"}, auth_ctx)
+                    return
                 if body.get("is_dir", False):
                     target.mkdir(parents=True, exist_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.touch(exist_ok=True)
-                self._send_json(200, {"ok": True, "message": "Created", "path": str(target)})
+                self._send_json(200, {"ok": True, "message": "Created", "path": str(target)}, auth_ctx)
                 return
 
             if parsed.path == "/exec/stream":
-                command = body.get("command", "").strip()
-                cwd = body.get("cwd", default_workspace) or default_workspace
-                if not os.path.isdir(cwd):
-                    os.makedirs(cwd, exist_ok=True)
+                if not self._require_admin(auth_ctx, "POST /exec/stream (shell)"):
+                    return
+                command = str(body.get("command", "")).strip()
+                if not command:
+                    self._send_json(400, {"ok": False, "message": "Command is required"}, auth_ctx)
+                    return
+                req_cwd = str(body.get("cwd", default_workspace) or default_workspace)
+                cwd_path = resolve_jailed(req_cwd, workspace_root)
+                if cwd_path is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Working directory outside workspace jail"}, auth_ctx)
+                    return
+                cwd_path.mkdir(parents=True, exist_ok=True)
+                cwd = str(cwd_path)
+                try:
+                    timeout_sec = max(1, min(int(body.get("timeout_sec", 120)), 300))
+                except (TypeError, ValueError):
+                    timeout_sec = 120
+
                 if command == "cd" or command.startswith("cd "):
-                    dest = command[2:].strip() or os.path.expanduser("~")
-                    new_dir = os.path.abspath(os.path.join(cwd, os.path.expanduser(dest)))
+                    dest = command[2:].strip() or default_workspace
+                    candidate = os.path.join(cwd, os.path.expanduser(dest)) if not os.path.isabs(os.path.expanduser(dest)) else os.path.expanduser(dest)
+                    jailed_dest = resolve_jailed(candidate, workspace_root)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
                     self.send_header("Connection", "close")
+                    self.send_header("X-Gravity-Server-Response-Proof", guard.response_proof(auth_ctx, 200))
                     self.end_headers()
-                    if os.path.isdir(new_dir):
-                        self._write_ndjson({"type": "done", "exit_code": 0, "duration_ms": 1, "cwd": new_dir})
+                    if jailed_dest is None:
+                        self._write_ndjson({"type": "stderr", "data": "cd: path outside workspace jail\n"})
+                        self._write_ndjson({"type": "done", "exit_code": 1, "duration_ms": 1, "cwd": cwd})
+                    elif jailed_dest.is_dir():
+                        self._write_ndjson({"type": "done", "exit_code": 0, "duration_ms": 1, "cwd": str(jailed_dest)})
                     else:
-                        self._write_ndjson({"type": "stderr", "data": f"cd: no such directory: {new_dir}\n"})
+                        self._write_ndjson({"type": "stderr", "data": f"cd: no such directory: {jailed_dest}\n"})
                         self._write_ndjson({"type": "done", "exit_code": 1, "duration_ms": 1, "cwd": cwd})
                     return
-                self._stream_process(["bash", "-lc", command], cwd, command, use_shell=False)
+
+                self._stream_process(["bash", "-lc", command], cwd, command, timeout_sec, auth_ctx)
                 return
 
             if parsed.path == "/agy/stream":
-                prompt = body.get("prompt", "").strip()
-                cwd = body.get("cwd", default_workspace) or default_workspace
-                agy_bin = body.get("agy_bin", "agy").strip() or "agy"
-                mode = body.get("mode", "code")
-                extra_args = body.get("extra_args", "").strip()
-                if not os.path.isdir(cwd):
-                    os.makedirs(cwd, exist_ok=True)
+                prompt = str(body.get("prompt", "")).strip()
+                if not prompt:
+                    self._send_json(400, {"ok": False, "message": "Prompt is required"}, auth_ctx)
+                    return
+                req_cwd = str(body.get("cwd", default_workspace) or default_workspace)
+                cwd_path = resolve_jailed(req_cwd, workspace_root)
+                if cwd_path is None:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Working directory outside workspace jail"}, auth_ctx)
+                    return
+                cwd_path.mkdir(parents=True, exist_ok=True)
+                cwd = str(cwd_path)
+
+                agy_bin = str(body.get("agy_bin", "agy")).strip() or "agy"
+                if not validate_binary_name(agy_bin):
+                    self._send_json(400, {"ok": False, "error": "invalid_binary", "message": "Invalid agy_bin executable name"}, auth_ctx)
+                    return
+
+                mode = str(body.get("mode", "code")).strip() or "code"
+                if mode not in ("code", "plan", "explain", "review", "raw"):
+                    self._send_json(400, {"ok": False, "error": "invalid_mode", "message": "Unsupported agent mode"}, auth_ctx)
+                    return
+                if mode == "raw" and not self._require_admin(auth_ctx, "POST /agy/stream (mode=raw)"):
+                    return
+
+                extra_args = str(body.get("extra_args", "")).strip()
+                if extra_args and scope != SCOPE_ADMIN:
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "insufficient_scope", "message": "chat_read token cannot supply extra CLI flags."},
+                        auth_ctx,
+                    )
+                    return
+                try:
+                    timeout_sec = max(1, min(int(body.get("timeout_sec", 180)), 300))
+                except (TypeError, ValueError):
+                    timeout_sec = 180
 
                 prefix_map = {
                     "plan": "Create a concise implementation plan before editing files: ",
                     "explain": "Explain the architecture and code relevant to: ",
                     "review": "Review recent code and git diff for bugs or improvements: ",
                 }
-                final_prompt = prefix_map.get(mode, "") + prompt
                 cmd = [agy_bin]
-                if extra_args:
-                    cmd.extend(shlex.split(extra_args))
-                if mode == "raw":
-                    cmd = ["bash", "-lc", f"{agy_bin} {prompt}"]
-                    display = f"{agy_bin} {prompt}"
-                else:
-                    cmd.extend(["-p", final_prompt])
-                    display = " ".join(shlex.quote(c) for c in cmd)
-                self._stream_process(cmd, cwd, display, use_shell=False)
+                try:
+                    if extra_args:
+                        cmd.extend(shlex.split(extra_args))
+                    if mode == "raw":
+                        cmd.extend(shlex.split(prompt))
+                    else:
+                        cmd.extend(["-p", prefix_map.get(mode, "") + prompt])
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_arguments", "message": f"Invalid argument syntax: {exc}"}, auth_ctx)
+                    return
+
+                display = " ".join(shlex.quote(c) for c in cmd)
+                self._stream_process(cmd, cwd, display, timeout_sec, auth_ctx)
                 return
 
-            self._send_json(404, {"ok": False, "message": "Unknown endpoint"})
+            self._send_json(404, {"ok": False, "message": "Unknown endpoint"}, auth_ctx)
 
     return BridgeHandler
 
+
+def _load_hex_key(env_name):
+    env_token = os.environ.get(env_name, "").strip()
+    if not env_token:
+        return secrets.token_bytes(32), False
+    try:
+        key = bytes.fromhex(env_token)
+    except ValueError:
+        print(f"ERROR: {env_name} must be 64 hexadecimal characters (32 bytes).", file=sys.stderr, flush=True)
+        sys.exit(2)
+    if len(key) != 32:
+        print(f"ERROR: {env_name} must be 64 hexadecimal characters (32 bytes).", file=sys.stderr, flush=True)
+        sys.exit(2)
+    return key, True
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="GravityLink Hardened PRoot Ubuntu Bridge")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--token", default="")
     parser.add_argument("--workspace", default="/root/workspace")
     parser.add_argument("--distro", default="ubuntu")
+    parser.add_argument("--ttl-sec", type=int, default=1200, help="Dead-man session TTL in seconds (default 20m)")
+    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--burst-limit", type=int, default=5)
+    parser.add_argument("--burst-window", type=int, default=15)
+    parser.add_argument("--failure-limit", type=int, default=3)
+    parser.add_argument("--incident-dir", default="")
+    parser.add_argument("--keep-alive-on-trip", action="store_true", help="Keep server alive after frequency-spike tripwire instead of auto-closing")
+    parser.add_argument("--no-exit-on-expiry", action="store_true", help="Keep server alive returning 401 after TTL expiry")
+    parser.add_argument("--unsafe-allow-lan", action="store_true", help="Explicitly allow non-loopback bind host")
     args = parser.parse_args()
-    os.makedirs(args.workspace, exist_ok=True)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.token, args.workspace, args.distro))
-    print(f"GravityLink Bridge listening on http://{args.host}:{args.port} (workspace={args.workspace})", flush=True)
+
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.unsafe_allow_lan:
+        print(
+            f"ERROR: Refusing to bind non-loopback host '{args.host}' without --unsafe-allow-lan.",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+
+    admin_key, admin_from_env = _load_hex_key("GRAVITY_BRIDGE_TOKEN")
+    chat_key, chat_from_env = _load_hex_key("GRAVITY_BRIDGE_CHAT_TOKEN")
+    if hmac.compare_digest(admin_key, chat_key):
+        print("ERROR: GRAVITY_BRIDGE_TOKEN and GRAVITY_BRIDGE_CHAT_TOKEN must be distinct keys.", file=sys.stderr, flush=True)
+        sys.exit(2)
+
+    workspace_root = Path(os.path.expanduser(args.workspace)).resolve()
+    workspace_root.mkdir(parents=True, exist_ok=True)
+
+    guard = SessionGuard(
+        admin_key_bytes=admin_key,
+        chat_key_bytes=chat_key,
+        ttl_sec=args.ttl_sec,
+        max_turns=args.max_turns,
+        burst_limit=args.burst_limit,
+        burst_window_sec=args.burst_window,
+        failure_limit=args.failure_limit,
+        incident_dir=args.incident_dir or None,
+        auto_close_on_trip=not args.keep_alive_on_trip,
+        exit_on_expiry=not args.no_exit_on_expiry,
+    )
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(guard, workspace_root, args.distro))
+    guard.set_shutdown_callback(server.shutdown)
+
+    stop_watchdog = threading.Event()
+    def _ttl_watchdog():
+        while not stop_watchdog.wait(0.25):
+            if guard.check_ttl_expiry():
+                break
+
+    threading.Thread(target=_ttl_watchdog, daemon=True).start()
+
+    if hasattr(signal, "SIGUSR1"):
+        def _on_revoke_signal(_signum, _frame):
+            guard.revoke("sigusr1_yank")
+        signal.signal(signal.SIGUSR1, _on_revoke_signal)
+
+    actual_port = server.server_address[1]
+    print(
+        f"GravityLink Hardened Bridge listening on http://{args.host}:{actual_port} "
+        f"(workspace={workspace_root}, pid={os.getpid()}, ttl={guard.ttl_sec}s)",
+        flush=True,
+    )
+    if admin_from_env:
+        print("Admin key (admin_cli): loaded from GRAVITY_BRIDGE_TOKEN env var.", flush=True)
+    else:
+        print(f"Operator admin_cli key (hold privately; never saved to disk):\n{admin_key.hex()}", flush=True)
+    if chat_from_env:
+        print("Bridged chat key (chat_read): loaded from GRAVITY_BRIDGE_CHAT_TOKEN env var.", flush=True)
+    else:
+        print(f"Bridged chat_read key (read/chat ONLY — no shell or file writes):\n{chat_key.hex()}", flush=True)
+    print(
+        f"Dead-man switch: ttl={guard.ttl_sec}s, burst={guard.burst_limit}/{guard.burst_window_sec}s, "
+        f"max_turns={guard.max_turns}, failure_limit={guard.failure_limit}",
+        flush=True,
+    )
+    print(f"Emergency revoke: kill -USR1 {os.getpid()}  (or POST /session/revoke)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        guard.revoke("keyboard_interrupt")
         print("\nBridge stopped.", flush=True)
+    finally:
+        stop_watchdog.set()
+        server.server_close()
+
 
 if __name__ == "__main__":
     main()

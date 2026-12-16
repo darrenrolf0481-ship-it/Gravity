@@ -4,6 +4,33 @@ import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 
 @JsonClass(generateAdapter = true)
+data class AuthChallengeRequest(
+    @Json(name = "client_nonce") val clientNonce: String,
+    @Json(name = "key_id") val keyId: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class AuthChallengeResponse(
+    @Json(name = "server_nonce") val serverNonce: String = "",
+    @Json(name = "server_proof") val serverProof: String = "",
+    val scope: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class RevokeSessionRequest(
+    val reason: String = "user_revoked"
+)
+
+@JsonClass(generateAdapter = true)
+data class RevokeSessionResponse(
+    val ok: Boolean = true,
+    val revoked: Boolean = true,
+    @Json(name = "killed_processes") val killedProcesses: Int = 0,
+    @Json(name = "incident_log") val incidentLog: String = "",
+    val message: String = ""
+)
+
+@JsonClass(generateAdapter = true)
 data class HealthResponse(
     val status: String = "ok",
     val distro: String = "ubuntu",
@@ -14,7 +41,23 @@ data class HealthResponse(
     val workspace: String = "/root/workspace",
     val hostname: String = "",
     @Json(name = "uptime_seconds") val uptimeSeconds: Long = 0,
-    @Json(name = "python_version") val pythonVersion: String = ""
+    @Json(name = "python_version") val pythonVersion: String = "",
+    @Json(name = "token_scope") val tokenScope: String = "",
+    @Json(name = "ttl_remaining_sec") val ttlRemainingSec: Long = 0,
+    @Json(name = "ttl_total_sec") val ttlTotalSec: Long = 1200,
+    @Json(name = "chat_token_revoked") val chatTokenRevoked: Boolean = false,
+    @Json(name = "turns_used") val turnsUsed: Int = 0,
+    @Json(name = "max_turns") val maxTurns: Int = 20,
+    @Json(name = "burst_count") val burstCount: Int = 0,
+    @Json(name = "burst_limit") val burstLimit: Int = 5,
+    @Json(name = "burst_window_sec") val burstWindowSec: Int = 15,
+    @Json(name = "consecutive_failures") val consecutiveFailures: Int = 0,
+    @Json(name = "failure_limit") val failureLimit: Int = 3,
+    @Json(name = "breaker_tripped") val breakerTripped: Boolean = false,
+    @Json(name = "breaker_reason") val breakerReason: String = "",
+    @Json(name = "active_processes") val activeProcesses: Int = 0,
+    @Json(name = "session_revoked") val sessionRevoked: Boolean = false,
+    @Json(name = "last_incident_log") val lastIncidentLog: String = ""
 )
 
 data class HealthProbeResult(
@@ -68,8 +111,10 @@ data class CreateEntryRequest(
 @JsonClass(generateAdapter = true)
 data class SimpleStatusResponse(
     val ok: Boolean = true,
+    val error: String = "",
     val message: String = "",
-    val path: String = ""
+    val path: String = "",
+    @Json(name = "incident_log") val incidentLog: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -85,7 +130,8 @@ data class AgyRunRequest(
     val cwd: String,
     @Json(name = "agy_bin") val agyBin: String = "agy",
     val mode: String = "code",
-    @Json(name = "extra_args") val extraArgs: String = ""
+    @Json(name = "extra_args") val extraArgs: String = "",
+    @Json(name = "timeout_sec") val timeoutSec: Int = 180
 )
 
 @JsonClass(generateAdapter = true)
@@ -100,5 +146,5 @@ data class StreamEvent(
 
 sealed interface BridgeResult<out T> {
     data class Success<T>(val data: T) : BridgeResult<T>
-    data class Failure(val message: String, val code: Int? = null) : BridgeResult<Nothing>
+    data class Failure(val message: String, val code: Int? = null, val errorCode: String? = null) : BridgeResult<Nothing>
 }

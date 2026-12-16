@@ -10,12 +10,13 @@ import com.example.data.local.TerminalLogDao
 import com.example.data.local.TerminalLogEntity
 import com.example.data.network.BridgeClient
 import com.example.data.network.BridgeResult
-import com.example.data.network.BridgeScriptGenerator
 import com.example.data.network.DirectoryResponse
 import com.example.data.network.FileContentResponse
 import com.example.data.network.HealthProbeResult
+import com.example.data.network.RevokeSessionResponse
 import com.example.data.network.SimpleStatusResponse
 import com.example.data.network.StreamEvent
+import com.example.data.network.TreeResponse
 import kotlinx.coroutines.flow.Flow
 
 class GravityRepository(
@@ -37,7 +38,7 @@ class GravityRepository(
                     host = "127.0.0.1",
                     port = 8787,
                     useHttps = false,
-                    authToken = BridgeScriptGenerator.generateSecureToken(),
+                    authToken = "", // Ephemeral session tokens are held strictly in memory, never persisted.
                     distroName = "ubuntu",
                     workspacePath = "/root/workspace",
                     agyCommand = "agy",
@@ -61,11 +62,13 @@ class GravityRepository(
     }
 
     suspend fun saveProfile(profile: ConnectionProfile, setAsActive: Boolean = false): Long {
-        val id = if (profile.id == 0L) {
-            profileDao.insert(profile)
+        // Never persist session keys to SQLite.
+        val sanitized = profile.copy(authToken = "")
+        val id = if (sanitized.id == 0L) {
+            profileDao.insert(sanitized)
         } else {
-            profileDao.update(profile)
-            profile.id
+            profileDao.update(sanitized)
+            sanitized.id
         }
         if (setAsActive) {
             profileDao.clearActive()
@@ -126,46 +129,90 @@ class GravityRepository(
 
     suspend fun deleteSnippet(id: Long) = snippetDao.deleteById(id)
 
-    suspend fun probeHealth(profile: ConnectionProfile): BridgeResult<HealthProbeResult> =
-        bridgeClient.probeHealth(profile)
+    suspend fun probeHealth(profile: ConnectionProfile, sessionToken: String): BridgeResult<HealthProbeResult> =
+        bridgeClient.probeHealth(profile, sessionToken)
 
-    suspend fun listFiles(profile: ConnectionProfile, path: String): BridgeResult<DirectoryResponse> =
-        bridgeClient.listFiles(profile, path)
+    suspend fun revokeSession(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        reason: String = "user_revoked"
+    ): BridgeResult<RevokeSessionResponse> = bridgeClient.revokeSession(profile, sessionToken, reason)
+
+    suspend fun revokeChatToken(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        reason: String = "operator_yanked_chat"
+    ): BridgeResult<RevokeSessionResponse> = bridgeClient.revokeChatToken(profile, sessionToken, reason)
+
+    suspend fun resetCircuitBreaker(
+        profile: ConnectionProfile,
+        sessionToken: String
+    ): BridgeResult<SimpleStatusResponse> = bridgeClient.resetCircuitBreaker(profile, sessionToken)
+
+    suspend fun cancelBridgeProcesses(
+        profile: ConnectionProfile,
+        sessionToken: String
+    ): BridgeResult<SimpleStatusResponse> = bridgeClient.cancelBridgeProcesses(profile, sessionToken)
+
+    suspend fun listFiles(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        path: String
+    ): BridgeResult<DirectoryResponse> = bridgeClient.listFiles(profile, sessionToken, path)
 
     suspend fun fetchTree(
         profile: ConnectionProfile,
+        sessionToken: String,
         rootPath: String,
         depth: Int = 2
-    ) = bridgeClient.fetchTree(profile, rootPath, depth)
+    ): BridgeResult<TreeResponse> = bridgeClient.fetchTree(profile, sessionToken, rootPath, depth)
 
-    suspend fun readFile(profile: ConnectionProfile, path: String): BridgeResult<FileContentResponse> =
-        bridgeClient.readFile(profile, path)
+    suspend fun readFile(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        path: String
+    ): BridgeResult<FileContentResponse> = bridgeClient.readFile(profile, sessionToken, path)
 
-    suspend fun saveFile(profile: ConnectionProfile, path: String, content: String): BridgeResult<SimpleStatusResponse> =
-        bridgeClient.saveFile(profile, path, content)
+    suspend fun saveFile(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        path: String,
+        content: String
+    ): BridgeResult<SimpleStatusResponse> = bridgeClient.saveFile(profile, sessionToken, path, content)
 
-    suspend fun createEntry(profile: ConnectionProfile, path: String, isDir: Boolean): BridgeResult<SimpleStatusResponse> =
-        bridgeClient.createEntry(profile, path, isDir)
+    suspend fun createEntry(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        path: String,
+        isDir: Boolean
+    ): BridgeResult<SimpleStatusResponse> = bridgeClient.createEntry(profile, sessionToken, path, isDir)
 
-    suspend fun deleteEntry(profile: ConnectionProfile, path: String): BridgeResult<SimpleStatusResponse> =
-        bridgeClient.deleteEntry(profile, path)
+    suspend fun deleteEntry(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        path: String,
+        confirm: Boolean = true
+    ): BridgeResult<SimpleStatusResponse> = bridgeClient.deleteEntry(profile, sessionToken, path, confirm)
 
     suspend fun streamShellCommand(
         profile: ConnectionProfile,
+        sessionToken: String,
         command: String,
         cwd: String,
         onEvent: suspend (StreamEvent) -> Unit
-    ): BridgeResult<Unit> = bridgeClient.streamShellCommand(profile, command, cwd, onEvent)
+    ): BridgeResult<Unit> = bridgeClient.streamShellCommand(profile, sessionToken, command, cwd, onEvent)
 
     suspend fun streamAgyPrompt(
         profile: ConnectionProfile,
+        sessionToken: String,
         prompt: String,
         cwd: String,
         mode: String,
         extraArgs: String,
         onEvent: suspend (StreamEvent) -> Unit
-    ): BridgeResult<Unit> = bridgeClient.streamAgyPrompt(profile, prompt, cwd, mode, extraArgs, onEvent)
+    ): BridgeResult<Unit> = bridgeClient.streamAgyPrompt(profile, sessionToken, prompt, cwd, mode, extraArgs, onEvent)
 
     fun cancelAgentRun() = bridgeClient.cancelActiveAgentCall()
     fun cancelShellRun() = bridgeClient.cancelActiveShellCall()
+    fun cancelAllRuns() = bridgeClient.cancelAllActiveCalls()
 }

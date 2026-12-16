@@ -44,6 +44,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.agent.rememberAgentSession
 import com.example.ui.GravityViewModel
 import com.example.ui.screens.AgentScreen
 import com.example.ui.screens.ConnectScreen
@@ -85,7 +86,9 @@ fun GravityLinkApp(
 
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
+    val bridgeSessionToken by viewModel.bridgeSessionToken.collectAsStateWithLifecycle()
     val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
+    val agentSession = rememberAgentSession(viewModel)
     val currentCwd by viewModel.currentCwd.collectAsStateWithLifecycle()
     val agentMessages by viewModel.agentMessages.collectAsStateWithLifecycle()
     val selectedMode by viewModel.selectedAgentMode.collectAsStateWithLifecycle()
@@ -188,14 +191,20 @@ fun GravityLinkApp(
                         ConnectScreen(
                             profiles = profiles,
                             activeProfile = activeProfile,
+                            bridgeSessionToken = bridgeSessionToken,
                             connectionStatus = connectionStatus,
+                            onBridgeSessionTokenChange = viewModel::setBridgeSessionToken,
                             onProbeConnection = viewModel::probeConnection,
+                            onRevokeBridgeSession = { viewModel.revokeBridgeSession("user_revoked") },
+                            onResetBridgeBreaker = viewModel::resetBridgeCircuitBreaker,
                             onSelectProfile = viewModel::selectProfile,
                             onSaveProfile = { viewModel.saveProfile(it, setAsActive = true) },
                             onDeleteProfile = viewModel::deleteProfile,
-                            onRotateToken = viewModel::rotateToken,
                             onShowMessage = viewModel::showMessage,
-                            onOpenAgentTab = { navigateTo(GravityDestination.AGENT) }
+                            onOpenAgentTab = { navigateTo(GravityDestination.AGENT) },
+                            agentGatewayPanel = {
+                                agentSession.Panel(onShowMessage = viewModel::showMessage)
+                            }
                         )
                     }
 
