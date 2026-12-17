@@ -595,6 +595,8 @@ class BridgeClient {
         cwd: String,
         mode: String,
         extraArgs: String,
+        continueThread: Boolean = false,
+        conversationId: String = "",
         onEvent: suspend (StreamEvent) -> Unit
     ): BridgeResult<Unit> = streamEndpoint(
         profile = profile,
@@ -606,7 +608,9 @@ class BridgeClient {
                 cwd = cwd,
                 agyBin = profile.agyCommand.ifBlank { "agy" },
                 mode = mode,
-                extraArgs = extraArgs
+                extraArgs = extraArgs,
+                continueThread = continueThread,
+                conversationId = conversationId
             )
         ),
         callSlot = activeAgentCall,

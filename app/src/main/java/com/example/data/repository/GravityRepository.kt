@@ -212,8 +212,20 @@ class GravityRepository(
         cwd: String,
         mode: String,
         extraArgs: String,
+        continueThread: Boolean = false,
+        conversationId: String = "",
         onEvent: suspend (StreamEvent) -> Unit
-    ): BridgeResult<Unit> = bridgeClient.streamAgyPrompt(profile, sessionToken, prompt, cwd, mode, extraArgs, onEvent)
+    ): BridgeResult<Unit> = bridgeClient.streamAgyPrompt(
+        profile,
+        sessionToken,
+        prompt,
+        cwd,
+        mode,
+        extraArgs,
+        continueThread,
+        conversationId,
+        onEvent
+    )
 
     suspend fun fetchCronStatus(
         profile: ConnectionProfile,

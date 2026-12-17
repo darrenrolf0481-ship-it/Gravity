@@ -51,6 +51,7 @@ data class CodeEditorState(
 }
 
 enum class AgentMode(val key: String, val label: String) {
+    CHAT("chat", "Chat"),
     CODE("code", "Code"),
     PLAN("plan", "Plan"),
     EXPLAIN("explain", "Explain"),
@@ -110,8 +111,11 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
     private val _currentCwd = MutableStateFlow("/root/workspace")
     val currentCwd: StateFlow<String> = _currentCwd.asStateFlow()
 
-    private val _selectedAgentMode = MutableStateFlow(AgentMode.CODE)
+    private val _selectedAgentMode = MutableStateFlow(AgentMode.CHAT)
     val selectedAgentMode: StateFlow<AgentMode> = _selectedAgentMode.asStateFlow()
+
+    private val _continueAgentThread = MutableStateFlow(true)
+    val continueAgentThread: StateFlow<Boolean> = _continueAgentThread.asStateFlow()
 
     private val _agentExtraArgs = MutableStateFlow("")
     val agentExtraArgs: StateFlow<String> = _agentExtraArgs.asStateFlow()
@@ -426,6 +430,10 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         _selectedAgentMode.value = mode
     }
 
+    fun setContinueAgentThread(enabled: Boolean) {
+        _continueAgentThread.value = enabled
+    }
+
     fun setAgentExtraArgs(args: String) {
         _agentExtraArgs.value = args
     }
@@ -443,9 +451,10 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         val mode = _selectedAgentMode.value
         val cwd = _currentCwd.value.ifBlank { profile.workspacePath }
         val extraArgs = _agentExtraArgs.value.trim()
+        val continueThread = _continueAgentThread.value
 
         viewModelScope.launch {
-            executeAgentPrompt(profile, prompt, mode, cwd, extraArgs)
+            executeAgentPrompt(profile, prompt, mode, cwd, extraArgs, continueThread)
         }
     }
 
@@ -456,7 +465,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
     ): BridgeResult<AgentMessageEntity> {
         val profile = activeProfile.value
             ?: return BridgeResult.Failure("No active connection profile", code = 400)
-        return executeAgentPrompt(profile, prompt.trim(), mode, cwd, extraArgs = "")
+        return executeAgentPrompt(profile, prompt.trim(), mode, cwd, extraArgs = "", continueThread = false)
     }
 
     private suspend fun executeAgentPrompt(
@@ -464,7 +473,8 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
         prompt: String,
         mode: AgentMode,
         cwd: String,
-        extraArgs: String
+        extraArgs: String,
+        continueThread: Boolean = false
     ): BridgeResult<AgentMessageEntity> {
         val token = _bridgeSessionToken.value
         if (!BridgeScriptGenerator.isValidSessionToken(token)) {
@@ -506,7 +516,8 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                 prompt = prompt,
                 cwd = cwd,
                 mode = mode.key,
-                extraArgs = extraArgs
+                extraArgs = extraArgs,
+                continueThread = continueThread
             ) { event ->
                 when (event.type) {
                     "meta" -> {

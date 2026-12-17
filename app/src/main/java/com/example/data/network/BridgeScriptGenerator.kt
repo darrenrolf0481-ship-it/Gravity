@@ -95,6 +95,7 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 NONCE_TTL_SECONDS = 30.0
 MAX_PENDING_NONCES = 256
 SAFE_BIN_RE = re.compile(r"^[a-zA-Z0-9._/@+-]+${'$'}")
+SAFE_CONV_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}${'$'}")
 
 SCOPE_ADMIN = "admin_cli"
 SCOPE_CHAT = "chat_read"
@@ -1461,6 +1462,7 @@ def make_handler(guard, workspace_root, distro_name, cron_guard=None):
                 proc = subprocess.Popen(
                     cmd_args,
                     cwd=cwd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     shell=False,
@@ -2008,9 +2010,16 @@ def make_handler(guard, workspace_root, distro_name, cron_guard=None):
                 if not validate_binary_name(agy_bin):
                     self._send_json(400, {"ok": False, "error": "invalid_binary", "message": "Invalid agy_bin executable name"}, auth_ctx)
                     return
+                if scope != SCOPE_ADMIN and agy_bin != "agy":
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": "insufficient_scope", "message": "chat_read token can only invoke 'agy'."},
+                        auth_ctx,
+                    )
+                    return
 
-                mode = str(body.get("mode", "code")).strip() or "code"
-                if mode not in ("code", "plan", "explain", "review", "raw"):
+                mode = str(body.get("mode", "chat")).strip() or "chat"
+                if mode not in ("chat", "code", "plan", "explain", "review", "raw"):
                     self._send_json(400, {"ok": False, "error": "invalid_mode", "message": "Unsupported agent mode"}, auth_ctx)
                     return
                 if mode == "raw" and not self._require_admin(auth_ctx, "POST /agy/stream (mode=raw)"):
@@ -2024,6 +2033,23 @@ def make_handler(guard, workspace_root, distro_name, cron_guard=None):
                         auth_ctx,
                     )
                     return
+                continue_thread = bool(body.get("continue_thread", False))
+                conversation_id = str(body.get("conversation_id", "")).strip()
+                if conversation_id:
+                    if scope != SCOPE_ADMIN:
+                        self._send_json(
+                            403,
+                            {"ok": False, "error": "insufficient_scope", "message": "chat_read token cannot target arbitrary conversation IDs."},
+                            auth_ctx,
+                        )
+                        return
+                    if not SAFE_CONV_ID_RE.match(conversation_id):
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_conversation_id", "message": "Invalid conversation_id format."},
+                            auth_ctx,
+                        )
+                        return
                 try:
                     timeout_sec = max(1, min(int(body.get("timeout_sec", 180)), 300))
                 except (TypeError, ValueError):
@@ -2036,12 +2062,21 @@ def make_handler(guard, workspace_root, distro_name, cron_guard=None):
                 }
                 cmd = [agy_bin]
                 try:
-                    if extra_args:
-                        cmd.extend(shlex.split(extra_args))
+                    if scope == SCOPE_CHAT:
+                        cmd.extend(["--sandbox", "--mode", "plan", f"--print-timeout={timeout_sec}s"])
+                    else:
+                        if conversation_id:
+                            cmd.extend(["--conversation", conversation_id])
+                        elif continue_thread and mode != "raw":
+                            cmd.append("--continue")
+                        if mode != "raw" and Path(agy_bin).name == "agy":
+                            cmd.append(f"--print-timeout={timeout_sec}s")
+                        if extra_args:
+                            cmd.extend(shlex.split(extra_args))
                     if mode == "raw":
                         cmd.extend(shlex.split(prompt))
                     else:
-                        cmd.extend(["-p", prefix_map.get(mode, "") + prompt])
+                        cmd.append(f"-p={prefix_map.get(mode, '') + prompt}")
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_arguments", "message": f"Invalid argument syntax: {exc}"}, auth_ctx)
                     return

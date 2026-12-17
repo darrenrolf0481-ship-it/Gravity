@@ -129,8 +129,10 @@ data class AgyRunRequest(
     val prompt: String,
     val cwd: String,
     @Json(name = "agy_bin") val agyBin: String = "agy",
-    val mode: String = "code",
+    val mode: String = "chat",
     @Json(name = "extra_args") val extraArgs: String = "",
+    @Json(name = "continue_thread") val continueThread: Boolean = false,
+    @Json(name = "conversation_id") val conversationId: String = "",
     @Json(name = "timeout_sec") val timeoutSec: Int = 180
 )
 

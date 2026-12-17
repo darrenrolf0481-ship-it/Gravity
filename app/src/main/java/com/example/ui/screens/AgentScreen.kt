@@ -78,11 +78,13 @@ fun AgentScreen(
     currentCwd: String,
     messages: List<AgentMessageEntity>,
     selectedMode: AgentMode,
+    continueThread: Boolean = true,
     extraArgs: String,
     draftPrompt: String,
     isRunning: Boolean,
     onDraftChange: (String) -> Unit,
     onModeChange: (AgentMode) -> Unit,
+    onContinueThreadChange: (Boolean) -> Unit = {},
     onExtraArgsChange: (String) -> Unit,
     onSendPrompt: (String) -> Unit,
     onStopRun: () -> Unit,
@@ -94,10 +96,16 @@ fun AgentScreen(
     val context = LocalContext.current
     val listState = rememberLazyListState()
     var showFlagsDialog by remember { mutableStateOf(false) }
+    var didInitialScroll by remember { mutableStateOf(false) }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+            if (!didInitialScroll) {
+                listState.scrollToItem(messages.lastIndex)
+                didInitialScroll = true
+            } else {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
         }
     }
 
@@ -200,6 +208,14 @@ fun AgentScreen(
                                 onClick = { onModeChange(mode) },
                                 label = { Text(mode.label) },
                                 modifier = Modifier.testTag("agent_mode_${mode.key}")
+                            )
+                        }
+                        if (selectedMode != AgentMode.RAW) {
+                            FilterChip(
+                                selected = continueThread,
+                                onClick = { onContinueThreadChange(!continueThread) },
+                                label = { Text(if (continueThread) "Continue Thread" else "New Thread") },
+                                modifier = Modifier.testTag("agent_continue_thread")
                             )
                         }
                     }

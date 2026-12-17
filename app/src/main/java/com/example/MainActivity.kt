@@ -95,6 +95,7 @@ fun GravityLinkApp(
     val currentCwd by viewModel.currentCwd.collectAsStateWithLifecycle()
     val agentMessages by viewModel.agentMessages.collectAsStateWithLifecycle()
     val selectedMode by viewModel.selectedAgentMode.collectAsStateWithLifecycle()
+    val continueAgentThread by viewModel.continueAgentThread.collectAsStateWithLifecycle()
     val agentExtraArgs by viewModel.agentExtraArgs.collectAsStateWithLifecycle()
     val agentDraftPrompt by viewModel.agentDraftPrompt.collectAsStateWithLifecycle()
     val isAgentRunning by viewModel.isAgentRunning.collectAsStateWithLifecycle()
@@ -226,11 +227,13 @@ fun GravityLinkApp(
                             currentCwd = currentCwd,
                             messages = agentMessages,
                             selectedMode = selectedMode,
+                            continueThread = continueAgentThread,
                             extraArgs = agentExtraArgs,
                             draftPrompt = agentDraftPrompt,
                             isRunning = isAgentRunning,
                             onDraftChange = viewModel::setAgentDraftPrompt,
                             onModeChange = viewModel::setAgentMode,
+                            onContinueThreadChange = viewModel::setContinueAgentThread,
                             onExtraArgsChange = viewModel::setAgentExtraArgs,
                             onSendPrompt = viewModel::sendAgentPrompt,
                             onStopRun = viewModel::stopAgentRun,
