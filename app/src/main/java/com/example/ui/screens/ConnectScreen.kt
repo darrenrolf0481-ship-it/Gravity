@@ -82,6 +82,8 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ConnectionProfile
 import com.example.data.network.BridgeScriptGenerator
+import com.example.data.network.CronRunLogEntry
+import com.example.data.network.CronStatusResponse
 import com.example.ui.ConnectionStatus
 import com.example.ui.components.CommandCopyBox
 import com.example.ui.components.ConnectionPulseDot
@@ -105,6 +107,15 @@ fun ConnectScreen(
     onDeleteProfile: (ConnectionProfile) -> Unit,
     onShowMessage: (String) -> Unit,
     onOpenAgentTab: () -> Unit,
+    cronStatus: CronStatusResponse? = null,
+    cronLogs: List<CronRunLogEntry> = emptyList(),
+    isCronBusy: Boolean = false,
+    onArmCron: () -> Unit = {},
+    onRevokeAllCron: () -> Unit = {},
+    onToggleCronJob: (String, Boolean) -> Unit = { _, _ -> },
+    onToggleCronEmergency: (String, Boolean) -> Unit = { _, _ -> },
+    onRunCronJob: (String) -> Unit = {},
+    onRefreshCron: () -> Unit = {},
     agentGatewayPanel: @Composable () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -145,6 +156,23 @@ fun ConnectScreen(
 
             item(key = "local_agent_gateway") {
                 agentGatewayPanel()
+            }
+
+            if (connectionStatus is ConnectionStatus.Connected && cronStatus != null) {
+                item(key = "guarded_cron_scheduler") {
+                    GuardedCronCard(
+                        cronStatus = cronStatus,
+                        cronLogs = cronLogs,
+                        isAdminScope = connectionStatus.health.tokenScope == "admin_cli",
+                        isBusy = isCronBusy,
+                        onArmCron = onArmCron,
+                        onRevokeAllCron = onRevokeAllCron,
+                        onToggleJob = onToggleCronJob,
+                        onToggleEmergency = onToggleCronEmergency,
+                        onRunJob = onRunCronJob,
+                        onRefresh = onRefreshCron
+                    )
+                }
             }
 
             if (activeProfile != null) {
@@ -1020,4 +1048,230 @@ private fun ProfileEditorDialog(
             }
         }
     )
+}
+
+@Composable
+private fun GuardedCronCard(
+    cronStatus: CronStatusResponse,
+    cronLogs: List<CronRunLogEntry>,
+    isAdminScope: Boolean,
+    isBusy: Boolean,
+    onArmCron: () -> Unit,
+    onRevokeAllCron: () -> Unit,
+    onToggleJob: (String, Boolean) -> Unit,
+    onToggleEmergency: (String, Boolean) -> Unit,
+    onRunJob: (String) -> Unit,
+    onRefresh: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (cronStatus.armed) MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+            else MaterialTheme.colorScheme.outline
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Guarded Cron Scheduler",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "OFF by default • ≤${cronStatus.maxTurnsCeiling} turns / ≤${cronStatus.maxTimeoutCeilingSec}s • never auto-renews",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onRefresh, enabled = !isBusy) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh cron status")
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusPill(
+                    text = if (cronStatus.armed) {
+                        "ARMED • ${cronStatus.grantTtlRemainingSec / 60}m ${cronStatus.grantTtlRemainingSec % 60}s"
+                    } else {
+                        "DISARMED (OFF)"
+                    },
+                    containerColor = if (cronStatus.armed) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    contentColor = if (cronStatus.armed) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                StatusPill(
+                    text = "Quiet ${"%02d".format(cronStatus.quietHours.startHour)}:00–${"%02d".format(cronStatus.quietHours.endHour)}:00" +
+                        if (cronStatus.quietHours.activeNow) " (ACTIVE)" else "",
+                    containerColor = if (cronStatus.quietHours.activeNow) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    contentColor = if (cronStatus.quietHours.activeNow) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+
+            if (isAdminScope) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onArmCron,
+                        enabled = !isBusy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("arm_cron_button")
+                    ) {
+                        Text(if (cronStatus.armed) "Re-Arm (20m)" else "Arm Cron (20m)")
+                    }
+                    Button(
+                        onClick = onRevokeAllCron,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("revoke_all_cron_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Revoke All")
+                    }
+                }
+            } else {
+                Text(
+                    text = "Read-only token scope: connect with admin_cli to arm, toggle, or revoke cron jobs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            cronStatus.jobs.forEach { job ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.background,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = job.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${job.owner.uppercase()} • ${job.scheduleLabel} • ≤${job.maxTurns}t / ${job.timeoutSec}s",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = job.enabled,
+                                onCheckedChange = { onToggleJob(job.jobId, it) },
+                                enabled = isAdminScope && !isBusy
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = job.emergency,
+                                onClick = { if (isAdminScope && !isBusy) onToggleEmergency(job.jobId, !job.emergency) },
+                                enabled = isAdminScope && !isBusy,
+                                label = {
+                                    Text(
+                                        if (job.emergency) "Emergency Override ON" else "Respects Quiet Hours",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            )
+                            OutlinedButton(
+                                onClick = { onRunJob(job.jobId) },
+                                enabled = isAdminScope && cronStatus.armed && !isBusy
+                            ) {
+                                Text("Run Now")
+                            }
+                        }
+                        if (job.lastStatus != "never") {
+                            Text(
+                                text = "Last: ${job.lastStatus} (${job.lastRunUtc})",
+                                style = CodeSmallTextStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (cronLogs.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Recent Audit Receipts (Starcity Lounge + mamma-shadow)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    cronLogs.take(3).forEach { entry ->
+                        Text(
+                            text = "[${entry.status}] ${entry.jobId} (${entry.turnsUsed}/${entry.maxTurns}t, ${entry.durationMs}ms) — ${entry.summary}",
+                            style = CodeSmallTextStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

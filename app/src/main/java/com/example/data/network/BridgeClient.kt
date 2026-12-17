@@ -57,6 +57,13 @@ class BridgeClient {
     private val execReqAdapter = moshi.adapter(ExecRequest::class.java)
     private val agyReqAdapter = moshi.adapter(AgyRunRequest::class.java)
     private val streamEventAdapter = moshi.adapter(StreamEvent::class.java)
+    private val cronStatusAdapter = moshi.adapter(CronStatusResponse::class.java)
+    private val cronLogsAdapter = moshi.adapter(CronLogsResponse::class.java)
+    private val cronArmReqAdapter = moshi.adapter(CronArmRequest::class.java)
+    private val cronRevokeReqAdapter = moshi.adapter(CronRevokeRequest::class.java)
+    private val cronJobUpdateReqAdapter = moshi.adapter(CronJobUpdateRequest::class.java)
+    private val cronRunReqAdapter = moshi.adapter(CronRunRequest::class.java)
+    private val cronRunRespAdapter = moshi.adapter(CronRunResponse::class.java)
 
     private data class SignedRequest(
         val request: Request,
@@ -665,6 +672,209 @@ class BridgeClient {
             BridgeResult.Failure(e.message ?: "Stream error")
         } finally {
             callSlot.compareAndSet(call, null)
+        }
+    }
+
+    suspend fun fetchCronStatus(
+        profile: ConnectionProfile,
+        sessionToken: String
+    ): BridgeResult<CronStatusResponse> = withContext(Dispatchers.IO) {
+        val signed = when (val s = buildSignedRequest(profile, sessionToken, "GET", "cron/status")) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            probeClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                if (!verifyResponseProof(signed, response.code, response.header("X-Gravity-Server-Response-Proof"))) {
+                    return@withContext BridgeResult.Failure("Bridge response HMAC verification failed.", 401, "auth_failed")
+                }
+                val parsed = cronStatusAdapter.fromJson(bodyStr)
+                    ?: return@withContext BridgeResult.Failure("Malformed cron status JSON")
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while loading cron status.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to load cron status")
+        }
+    }
+
+    suspend fun fetchCronLogs(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        limit: Int = 20
+    ): BridgeResult<CronLogsResponse> = withContext(Dispatchers.IO) {
+        val signed = when (
+            val s = buildSignedRequest(
+                profile,
+                sessionToken,
+                "GET",
+                "cron/logs",
+                queryParams = mapOf("limit" to limit.coerceIn(1, 100).toString())
+            )
+        ) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            probeClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                if (!verifyResponseProof(signed, response.code, response.header("X-Gravity-Server-Response-Proof"))) {
+                    return@withContext BridgeResult.Failure("Bridge response HMAC verification failed.", 401, "auth_failed")
+                }
+                val parsed = cronLogsAdapter.fromJson(bodyStr)
+                    ?: return@withContext BridgeResult.Failure("Malformed cron logs JSON")
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while loading cron logs.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to load cron logs")
+        }
+    }
+
+    suspend fun armCron(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        ttlSec: Int = 1200
+    ): BridgeResult<CronStatusResponse> = withContext(Dispatchers.IO) {
+        val bodyBytes = cronArmReqAdapter.toJson(CronArmRequest(ttlSec)).toByteArray(Charsets.UTF_8)
+        val signed = when (val s = buildSignedRequest(profile, sessionToken, "POST", "cron/arm", bodyBytes = bodyBytes)) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            probeClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                val parsed = cronStatusAdapter.fromJson(bodyStr)
+                    ?: return@withContext BridgeResult.Failure("Malformed cron arm response")
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while arming cron.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to arm cron")
+        }
+    }
+
+    suspend fun revokeCron(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        reason: String = "operator_revoked_cron",
+        disableJobs: Boolean = true
+    ): BridgeResult<RevokeSessionResponse> = withContext(Dispatchers.IO) {
+        val bodyBytes = cronRevokeReqAdapter.toJson(CronRevokeRequest(reason, disableJobs)).toByteArray(Charsets.UTF_8)
+        val signed = when (val s = buildSignedRequest(profile, sessionToken, "POST", "cron/revoke", bodyBytes = bodyBytes)) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            probeClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                val parsed = revokeRespAdapter.fromJson(bodyStr) ?: RevokeSessionResponse(ok = true, revoked = true)
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while revoking cron.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to revoke cron")
+        }
+    }
+
+    suspend fun updateCronJob(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        jobId: String,
+        enabled: Boolean? = null,
+        emergency: Boolean? = null,
+        maxTurns: Int? = null,
+        timeoutSec: Int? = null
+    ): BridgeResult<CronStatusResponse> = withContext(Dispatchers.IO) {
+        val bodyBytes = cronJobUpdateReqAdapter.toJson(
+            CronJobUpdateRequest(jobId, enabled, emergency, maxTurns, timeoutSec)
+        ).toByteArray(Charsets.UTF_8)
+        val signed = when (val s = buildSignedRequest(profile, sessionToken, "POST", "cron/job", bodyBytes = bodyBytes)) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            probeClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                val parsed = cronStatusAdapter.fromJson(bodyStr)
+                    ?: return@withContext BridgeResult.Failure("Malformed cron job response")
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while updating cron job.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to update cron job")
+        }
+    }
+
+    suspend fun runCronJob(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        jobId: String
+    ): BridgeResult<CronRunResponse> = withContext(Dispatchers.IO) {
+        val bodyBytes = cronRunReqAdapter.toJson(CronRunRequest(jobId)).toByteArray(Charsets.UTF_8)
+        val signed = when (val s = buildSignedRequest(profile, sessionToken, "POST", "cron/run", bodyBytes = bodyBytes)) {
+            is BridgeResult.Success -> s.data
+            is BridgeResult.Failure -> return@withContext s
+        }
+        try {
+            streamClient.newCall(signed.request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext BridgeResult.Failure(
+                        parseErrorMessage(bodyStr, response.code),
+                        response.code,
+                        parseErrorCode(bodyStr)
+                    )
+                }
+                val parsed = cronRunRespAdapter.fromJson(bodyStr)
+                    ?: return@withContext BridgeResult.Failure("Malformed cron run response")
+                BridgeResult.Success(parsed)
+            }
+        } catch (e: IOException) {
+            BridgeResult.Failure("Bridge unreachable while running cron job.")
+        } catch (e: Exception) {
+            BridgeResult.Failure(e.message ?: "Failed to run cron job")
         }
     }
 

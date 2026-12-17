@@ -232,23 +232,51 @@ def main():
         "name",
         nargs="?",
         default="discover",
-        help="tool name, discover, mcp, bridge-health, bridge-revoke, bridge-revoke-chat, or bridge-reset-breaker",
+        help="tool name, discover, mcp, bridge-health, bridge-revoke, bridge-revoke-chat, bridge-reset-breaker, cron-status, cron-arm, cron-revoke, cron-job, cron-run, or cron-logs",
     )
     parser.add_argument("arguments", nargs="?", default="{}", help="JSON object or - for stdin")
     args = parser.parse_args()
     if args.name == "mcp":
         serve()
         return 0
-    if args.name in ("bridge-health", "bridge-revoke", "bridge-revoke-chat", "bridge-reset-breaker"):
+    bridge_cmds = (
+        "bridge-health",
+        "bridge-revoke",
+        "bridge-revoke-chat",
+        "bridge-reset-breaker",
+        "cron-status",
+        "cron-arm",
+        "cron-revoke",
+        "cron-job",
+        "cron-run",
+        "cron-logs",
+    )
+    if args.name in bridge_cmds:
         try:
+            extra = json.load(sys.stdin) if args.arguments == "-" else json.loads(args.arguments)
+            if not isinstance(extra, dict):
+                raise ValueError("Arguments must be a JSON object.")
             if args.name == "bridge-health":
                 status, data = bridge_request("GET", "/health")
             elif args.name == "bridge-revoke":
                 status, data = bridge_request("POST", "/session/revoke", payload={"reason": "cli_revoke"})
             elif args.name == "bridge-revoke-chat":
                 status, data = bridge_request("POST", "/session/revoke-chat", payload={"reason": "cli_yank_chat"})
-            else:
+            elif args.name == "bridge-reset-breaker":
                 status, data = bridge_request("POST", "/session/reset-breaker", payload={})
+            elif args.name == "cron-status":
+                status, data = bridge_request("GET", "/cron/status")
+            elif args.name == "cron-arm":
+                status, data = bridge_request("POST", "/cron/arm", payload=extra or {"ttl_sec": 1200})
+            elif args.name == "cron-revoke":
+                status, data = bridge_request("POST", "/cron/revoke", payload=extra or {"reason": "cli_revoke_cron"})
+            elif args.name == "cron-job":
+                status, data = bridge_request("POST", "/cron/job", payload=extra)
+            elif args.name == "cron-run":
+                status, data = bridge_request("POST", "/cron/run", payload=extra)
+            else:
+                limit = int(extra.get("limit", 20))
+                status, data = bridge_request("GET", "/cron/logs", query={"limit": str(limit)})
             ok = 200 <= status < 300 and data.get("ok", True)
             out = {"ok": ok, "status": status, "result": data}
         except (ValueError, OSError) as exc:

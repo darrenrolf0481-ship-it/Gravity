@@ -11,6 +11,8 @@ import com.example.data.local.TerminalLogEntity
 import com.example.data.network.BridgeClient
 import com.example.data.network.BridgeResult
 import com.example.data.network.BridgeScriptGenerator
+import com.example.data.network.CronRunLogEntry
+import com.example.data.network.CronStatusResponse
 import com.example.data.network.FileContentResponse
 import com.example.data.network.FileEntry
 import com.example.data.network.HealthResponse
@@ -95,6 +97,15 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
 
     private val _connectionStatus = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Offline())
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+
+    private val _cronStatus = MutableStateFlow<CronStatusResponse?>(null)
+    val cronStatus: StateFlow<CronStatusResponse?> = _cronStatus.asStateFlow()
+
+    private val _cronLogs = MutableStateFlow<List<CronRunLogEntry>>(emptyList())
+    val cronLogs: StateFlow<List<CronRunLogEntry>> = _cronLogs.asStateFlow()
+
+    private val _isCronBusy = MutableStateFlow(false)
+    val isCronBusy: StateFlow<Boolean> = _isCronBusy.asStateFlow()
 
     private val _currentCwd = MutableStateFlow("/root/workspace")
     val currentCwd: StateFlow<String> = _currentCwd.asStateFlow()
@@ -183,6 +194,7 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
                     val ws = health.workspace.ifBlank { profile.workspacePath }
                     _currentCwd.value = ws
                     loadWorkspaceTree(ws)
+                    refreshCronState(profile, token)
                     val agyTag = if (health.agyAvailable) "Antigravity ready" else "agy CLI not in PATH"
                     showMessage("Connected via mutual HMAC (${res.data.latencyMs}ms) • $agyTag")
                 }
@@ -220,8 +232,142 @@ class GravityViewModel(application: Application) : AndroidViewModel(application)
             "Local bridge session token cleared"
         }
         _bridgeSessionToken.value = ""
+        _cronStatus.value = null
+        _cronLogs.value = emptyList()
         _connectionStatus.value = ConnectionStatus.Offline("Session revoked — restart agy_bridge.py for a new key")
         return message
+    }
+
+    private suspend fun refreshCronState(profile: ConnectionProfile, token: String) {
+        when (val st = repository.fetchCronStatus(profile, token)) {
+            is BridgeResult.Success -> _cronStatus.value = st.data
+            is BridgeResult.Failure -> Unit
+        }
+        when (val logs = repository.fetchCronLogs(profile, token, limit = 10)) {
+            is BridgeResult.Success -> _cronLogs.value = logs.data.entries
+            is BridgeResult.Failure -> Unit
+        }
+    }
+
+    fun refreshCron() {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) return
+        viewModelScope.launch {
+            refreshCronState(profile, token)
+        }
+    }
+
+    fun armCron(ttlSec: Int = 1200) {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            showMessage("No active bridge session key.")
+            return
+        }
+        viewModelScope.launch {
+            _isCronBusy.value = true
+            try {
+                when (val res = repository.armCron(profile, token, ttlSec)) {
+                    is BridgeResult.Success -> {
+                        _cronStatus.value = res.data
+                        showMessage(res.data.message.ifBlank { "Cron scheduler armed (${ttlSec}s)" })
+                    }
+                    is BridgeResult.Failure -> showMessage(res.message)
+                }
+            } finally {
+                _isCronBusy.value = false
+            }
+        }
+    }
+
+    fun revokeAllCron(reason: String = "operator_one_tap_revoke") {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) {
+            showMessage("No active bridge session key.")
+            return
+        }
+        viewModelScope.launch {
+            _isCronBusy.value = true
+            try {
+                when (val res = repository.revokeCron(profile, token, reason, disableJobs = true)) {
+                    is BridgeResult.Success -> {
+                        showMessage(res.data.message.ifBlank { "All cron jobs revoked & disabled" })
+                        refreshCronState(profile, token)
+                    }
+                    is BridgeResult.Failure -> showMessage(res.message)
+                }
+            } finally {
+                _isCronBusy.value = false
+            }
+        }
+    }
+
+    fun toggleCronJob(jobId: String, enabled: Boolean) {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) return
+        viewModelScope.launch {
+            _isCronBusy.value = true
+            try {
+                when (val res = repository.updateCronJob(profile, token, jobId, enabled = enabled)) {
+                    is BridgeResult.Success -> {
+                        _cronStatus.value = res.data
+                        showMessage(if (enabled) "Enabled cron job '$jobId'" else "Disabled cron job '$jobId'")
+                    }
+                    is BridgeResult.Failure -> showMessage(res.message)
+                }
+            } finally {
+                _isCronBusy.value = false
+            }
+        }
+    }
+
+    fun toggleCronJobEmergency(jobId: String, emergency: Boolean) {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) return
+        viewModelScope.launch {
+            _isCronBusy.value = true
+            try {
+                when (val res = repository.updateCronJob(profile, token, jobId, emergency = emergency)) {
+                    is BridgeResult.Success -> {
+                        _cronStatus.value = res.data
+                        showMessage(
+                            if (emergency) "Emergency quiet-hours override ON for '$jobId'"
+                            else "Emergency quiet-hours override OFF for '$jobId'"
+                        )
+                    }
+                    is BridgeResult.Failure -> showMessage(res.message)
+                }
+            } finally {
+                _isCronBusy.value = false
+            }
+        }
+    }
+
+    fun runCronJobNow(jobId: String) {
+        val profile = activeProfile.value ?: return
+        val token = _bridgeSessionToken.value
+        if (!BridgeScriptGenerator.isValidSessionToken(token)) return
+        viewModelScope.launch {
+            _isCronBusy.value = true
+            try {
+                when (val res = repository.runCronJob(profile, token, jobId)) {
+                    is BridgeResult.Success -> {
+                        showMessage(res.data.message.ifBlank { "Cron job '$jobId' finished" })
+                        refreshCronState(profile, token)
+                    }
+                    is BridgeResult.Failure -> {
+                        showMessage(res.message)
+                        refreshCronState(profile, token)
+                    }
+                }
+            } finally {
+                _isCronBusy.value = false
+            }
+        }
     }
 
     fun resetBridgeCircuitBreaker() {

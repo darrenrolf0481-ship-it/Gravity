@@ -285,4 +285,118 @@ class AgentGatewayIntegrationTest {
             incidentDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun generatedBridgePassesAdversarialCronSecuritySuite() {
+        val scriptFile = Files.createTempFile("agy_bridge_cron_test_", ".py").toFile()
+        try {
+            scriptFile.writeText(BridgeScriptGenerator.pythonBridgeScript())
+            val testRunner = resolveTool("test_cron_security.py")
+            val proc = ProcessBuilder("python3", testRunner.absolutePath, scriptFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            if (!proc.waitFor(90, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                fail("test_cron_security.py timed out")
+            }
+            val output = proc.inputStream.bufferedReader().readText()
+            assertEquals(output, 0, proc.exitValue())
+        } finally {
+            scriptFile.delete()
+        }
+    }
+
+    @Test
+    fun kotlinBridgeClientCronControlsEndToEnd() = runBlocking {
+        val tempDir = Files.createTempDirectory("gravity_kotlin_cron_").toFile()
+        val workspace = File(tempDir, "ws").apply { mkdirs() }
+        val incidents = File(tempDir, "incidents")
+        val cronLogs = File(tempDir, "cron_logs")
+        val scriptFile = File(tempDir, "agy_bridge.py").apply {
+            writeText(BridgeScriptGenerator.pythonBridgeScript())
+        }
+        val port = findFreePort()
+        val adminToken = BridgeScriptGenerator.generateSecureToken()
+        val chatToken = BridgeScriptGenerator.generateSecureToken()
+
+        val bridgeProc = ProcessBuilder(
+            "python3",
+            scriptFile.absolutePath,
+            "--host", "127.0.0.1",
+            "--port", port.toString(),
+            "--workspace", workspace.absolutePath,
+            "--distro", "ubuntu",
+            "--incident-dir", incidents.absolutePath,
+            "--cron-log-dir", cronLogs.absolutePath
+        ).apply {
+            environment()["GRAVITY_BRIDGE_TOKEN"] = adminToken
+            environment()["GRAVITY_BRIDGE_CHAT_TOKEN"] = chatToken
+            redirectErrorStream(true)
+        }.start()
+
+        try {
+            var ready = false
+            repeat(50) {
+                if (!ready) {
+                    ready = runCatching { Socket("127.0.0.1", port).close(); true }.getOrDefault(false)
+                    if (!ready) Thread.sleep(50)
+                }
+            }
+            assertTrue("Bridge failed to start on $port", ready)
+
+            val client = BridgeClient()
+            val profile = ConnectionProfile(
+                name = "Loopback",
+                host = "127.0.0.1",
+                port = port,
+                authToken = "",
+                workspacePath = workspace.absolutePath
+            )
+
+            val initial = client.fetchCronStatus(profile, adminToken)
+            assertTrue("Expected cron status success, got $initial", initial is BridgeResult.Success)
+            val statusData = (initial as BridgeResult.Success).data
+            assertFalse("Cron must start OFF by default", statusData.armed)
+            assertEquals(5, statusData.jobs.size)
+            assertTrue("All jobs must start disabled", statusData.jobs.none { it.enabled })
+
+            val chatArm = client.armCron(profile, chatToken, 300)
+            assertTrue("chat_read must be blocked from arming cron", chatArm is BridgeResult.Failure)
+            assertEquals(403, (chatArm as BridgeResult.Failure).code)
+
+            val armed = client.armCron(profile, adminToken, 300)
+            assertTrue("admin_cli should arm cron, got $armed", armed is BridgeResult.Success)
+            assertTrue((armed as BridgeResult.Success).data.armed)
+
+            val toggled = client.updateCronJob(
+                profile,
+                adminToken,
+                jobId = "channel_watchdog",
+                enabled = true,
+                emergency = true
+            )
+            assertTrue(toggled is BridgeResult.Success)
+
+            val ran = client.runCronJob(profile, adminToken, "channel_watchdog")
+            assertTrue("Expected watchdog run ok, got $ran", ran is BridgeResult.Success)
+            assertEquals("ok", (ran as BridgeResult.Success).data.receipt?.status)
+
+            val logs = client.fetchCronLogs(profile, chatToken, limit = 10)
+            assertTrue(logs is BridgeResult.Success)
+            assertTrue((logs as BridgeResult.Success).data.entries.any { it.jobId == "channel_watchdog" })
+
+            val revoked = client.revokeCron(profile, adminToken, "kotlin_e2e_revoke", disableJobs = true)
+            assertTrue(revoked is BridgeResult.Success)
+
+            val afterRevoke = client.fetchCronStatus(profile, adminToken)
+            assertTrue(afterRevoke is BridgeResult.Success)
+            val afterData = (afterRevoke as BridgeResult.Success).data
+            assertFalse(afterData.armed)
+            assertTrue(afterData.jobs.none { it.enabled })
+        } finally {
+            bridgeProc.destroyForcibly()
+            bridgeProc.waitFor(5, TimeUnit.SECONDS)
+            tempDir.deleteRecursively()
+        }
+    }
 }

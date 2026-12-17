@@ -144,6 +144,104 @@ data class StreamEvent(
     val cwd: String? = null
 )
 
+@JsonClass(generateAdapter = true)
+data class CronQuietHours(
+    @Json(name = "start_hour") val startHour: Int = 23,
+    @Json(name = "end_hour") val endHour: Int = 7,
+    @Json(name = "active_now") val activeNow: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class CronJobInfo(
+    @Json(name = "job_id") val jobId: String = "",
+    val name: String = "",
+    val owner: String = "",
+    val action: String = "",
+    @Json(name = "schedule_label") val scheduleLabel: String = "",
+    val enabled: Boolean = false,
+    val emergency: Boolean = false,
+    @Json(name = "max_turns") val maxTurns: Int = 10,
+    @Json(name = "timeout_sec") val timeoutSec: Int = 60,
+    @Json(name = "last_run_utc") val lastRunUtc: String = "",
+    @Json(name = "last_status") val lastStatus: String = "never"
+)
+
+@JsonClass(generateAdapter = true)
+data class CronStatusResponse(
+    val ok: Boolean = true,
+    val armed: Boolean = false,
+    @Json(name = "grant_ttl_remaining_sec") val grantTtlRemainingSec: Long = 0,
+    @Json(name = "grant_ttl_total_sec") val grantTtlTotalSec: Long = 0,
+    @Json(name = "quiet_hours") val quietHours: CronQuietHours = CronQuietHours(),
+    @Json(name = "active_run_id") val activeRunId: String = "",
+    @Json(name = "active_job_id") val activeJobId: String = "",
+    @Json(name = "max_turns_ceiling") val maxTurnsCeiling: Int = 10,
+    @Json(name = "max_timeout_ceiling_sec") val maxTimeoutCeilingSec: Int = 120,
+    val jobs: List<CronJobInfo> = emptyList(),
+    @Json(name = "starcity_lounge_log") val starcityLoungeLog: String = "",
+    @Json(name = "mamma_shadow_log") val mammaShadowLog: String = "",
+    val message: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class CronRunLogEntry(
+    @Json(name = "run_id") val runId: String = "",
+    @Json(name = "job_id") val jobId: String = "",
+    val owner: String = "",
+    val action: String = "",
+    val status: String = "",
+    @Json(name = "started_at_utc") val startedAtUtc: String = "",
+    @Json(name = "ended_at_utc") val endedAtUtc: String = "",
+    @Json(name = "duration_ms") val durationMs: Long = 0,
+    @Json(name = "turns_used") val turnsUsed: Int = 0,
+    @Json(name = "max_turns") val maxTurns: Int = 0,
+    @Json(name = "timeout_sec") val timeoutSec: Int = 0,
+    @Json(name = "killed_process_groups") val killedProcessGroups: Int = 0,
+    @Json(name = "emergency_override") val emergencyOverride: Boolean = false,
+    @Json(name = "quiet_hours_active") val quietHoursActive: Boolean = false,
+    val summary: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class CronLogsResponse(
+    val ok: Boolean = true,
+    val entries: List<CronRunLogEntry> = emptyList(),
+    @Json(name = "starcity_lounge_log") val starcityLoungeLog: String = "",
+    @Json(name = "mamma_shadow_log") val mammaShadowLog: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class CronArmRequest(
+    @Json(name = "ttl_sec") val ttlSec: Int = 1200
+)
+
+@JsonClass(generateAdapter = true)
+data class CronRevokeRequest(
+    val reason: String = "operator_revoked_cron",
+    @Json(name = "disable_jobs") val disableJobs: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class CronJobUpdateRequest(
+    @Json(name = "job_id") val jobId: String,
+    val enabled: Boolean? = null,
+    val emergency: Boolean? = null,
+    @Json(name = "max_turns") val maxTurns: Int? = null,
+    @Json(name = "timeout_sec") val timeoutSec: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CronRunRequest(
+    @Json(name = "job_id") val jobId: String
+)
+
+@JsonClass(generateAdapter = true)
+data class CronRunResponse(
+    val ok: Boolean = true,
+    val receipt: CronRunLogEntry? = null,
+    val message: String = ""
+)
+
 sealed interface BridgeResult<out T> {
     data class Success<T>(val data: T) : BridgeResult<T>
     data class Failure(val message: String, val code: Int? = null, val errorCode: String? = null) : BridgeResult<Nothing>

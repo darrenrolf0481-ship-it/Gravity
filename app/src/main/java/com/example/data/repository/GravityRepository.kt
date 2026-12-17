@@ -10,6 +10,9 @@ import com.example.data.local.TerminalLogDao
 import com.example.data.local.TerminalLogEntity
 import com.example.data.network.BridgeClient
 import com.example.data.network.BridgeResult
+import com.example.data.network.CronLogsResponse
+import com.example.data.network.CronRunResponse
+import com.example.data.network.CronStatusResponse
 import com.example.data.network.DirectoryResponse
 import com.example.data.network.FileContentResponse
 import com.example.data.network.HealthProbeResult
@@ -211,6 +214,47 @@ class GravityRepository(
         extraArgs: String,
         onEvent: suspend (StreamEvent) -> Unit
     ): BridgeResult<Unit> = bridgeClient.streamAgyPrompt(profile, sessionToken, prompt, cwd, mode, extraArgs, onEvent)
+
+    suspend fun fetchCronStatus(
+        profile: ConnectionProfile,
+        sessionToken: String
+    ): BridgeResult<CronStatusResponse> = bridgeClient.fetchCronStatus(profile, sessionToken)
+
+    suspend fun fetchCronLogs(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        limit: Int = 20
+    ): BridgeResult<CronLogsResponse> = bridgeClient.fetchCronLogs(profile, sessionToken, limit)
+
+    suspend fun armCron(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        ttlSec: Int = 1200
+    ): BridgeResult<CronStatusResponse> = bridgeClient.armCron(profile, sessionToken, ttlSec)
+
+    suspend fun revokeCron(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        reason: String = "operator_revoked_cron",
+        disableJobs: Boolean = true
+    ): BridgeResult<RevokeSessionResponse> = bridgeClient.revokeCron(profile, sessionToken, reason, disableJobs)
+
+    suspend fun updateCronJob(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        jobId: String,
+        enabled: Boolean? = null,
+        emergency: Boolean? = null,
+        maxTurns: Int? = null,
+        timeoutSec: Int? = null
+    ): BridgeResult<CronStatusResponse> =
+        bridgeClient.updateCronJob(profile, sessionToken, jobId, enabled, emergency, maxTurns, timeoutSec)
+
+    suspend fun runCronJob(
+        profile: ConnectionProfile,
+        sessionToken: String,
+        jobId: String
+    ): BridgeResult<CronRunResponse> = bridgeClient.runCronJob(profile, sessionToken, jobId)
 
     fun cancelAgentRun() = bridgeClient.cancelActiveAgentCall()
     fun cancelShellRun() = bridgeClient.cancelActiveShellCall()

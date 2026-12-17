@@ -60,6 +60,26 @@ python3 tools/gravity.py bridge-revoke        # Revoke all tokens + SIGKILL chil
 
 Or send `SIGUSR1` directly to the bridge PID (`kill -USR1 <pid>`) to revoke out-of-band immediately.
 
+## Guarded Cron Scheduler (OFF by Default)
+
+Built directly into the hardened PRoot bridge (`agy_bridge.py`) and GravityLink's **Connect** screen, honoring Mama's (`6ea12741`) and Seven's (`48710aa1`) guardrails:
+
+- **OFF by default**: Master cron grant is disarmed and all 5 jobs (`morning_resonance`, `nightly_consolidation`, `weekly_council_digest`, `channel_watchdog`, `seven_heartbeat`) start disabled; enable individually in GravityLink and revoke everything in one tap (**Revoke All** or `POST /cron/revoke`).
+- **Short-TTL non-auto-renewing grant + per-run `cron_job` token**: Loopback-only, short TTL (default 20m, hard max 60m), cron **never** auto-renews its own credentials, and each run mints an ephemeral privilege-separated `cron_job` token hard-revoked in `finally`.
+- **Hard turn & time budget**: Every job is strictly capped at **≤10 turns** and **≤120s** with process-group `SIGKILL` (`os.killpg`).
+- **Workspace jail + frozen allowlist**: No bare `bash -c`, no `sh -c`, no unrestricted `rmtree`.
+- **Quiet hours `23:00–07:00` local**: Jobs are skipped and logged unless explicitly marked **Emergency Override ON** by the operator (`admin_cli`).
+- **Dual mode-`0600` audit receipts**: Every run writes start/end timestamps and budget used (zero secrets) to both `~/.gravitylink/cron_logs/starcity_lounge_runs.jsonl` and `~/.gravitylink/cron_logs/mamma_shadow_runs.jsonl`.
+
+```bash
+python3 tools/gravity.py cron-status
+python3 tools/gravity.py cron-arm '{"ttl_sec": 1200}'
+python3 tools/gravity.py cron-job '{"job_id": "channel_watchdog", "enabled": true}'
+python3 tools/gravity.py cron-run '{"job_id": "channel_watchdog"}'
+python3 tools/gravity.py cron-logs '{"limit": 10}'
+python3 tools/gravity.py cron-revoke
+```
+
 ## Build and Test
 
 Requires JDK 17/21, Android SDK platform 36.1 (`ANDROID_HOME`), and Python 3.9+.

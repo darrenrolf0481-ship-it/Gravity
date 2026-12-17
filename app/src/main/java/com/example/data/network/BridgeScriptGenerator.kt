@@ -98,6 +98,22 @@ SAFE_BIN_RE = re.compile(r"^[a-zA-Z0-9._/@+-]+${'$'}")
 
 SCOPE_ADMIN = "admin_cli"
 SCOPE_CHAT = "chat_read"
+SCOPE_CRON = "cron_job"
+
+CRON_MAX_TURNS_CEILING = 10
+CRON_MIN_TIMEOUT_SEC = 15
+CRON_MAX_TIMEOUT_SEC = 120
+CRON_MIN_GRANT_TTL_SEC = 60
+CRON_MAX_GRANT_TTL_SEC = 3600
+CRON_DEFAULT_GRANT_TTL_SEC = 1200
+
+CRON_ALLOWED_ACTIONS = frozenset({
+    "bridge_health_check",
+    "memory_journal_consolidation",
+    "council_lounge_digest",
+    "token_heartbeat_watchdog",
+    "seven_heartbeat_pulse",
+})
 
 EXTRA_PATHS = [
     os.path.expanduser("~/.local/bin"),
@@ -259,6 +275,7 @@ class SessionGuard:
             self._slots[SCOPE_ADMIN].key_id: SCOPE_ADMIN,
             self._slots[SCOPE_CHAT].key_id: SCOPE_CHAT,
         }
+        self._revoke_hooks = []
         self.created_at = time.time()
         self.ttl_sec = max(1, int(ttl_sec))
         self.expires_at = self.created_at + self.ttl_sec
@@ -288,6 +305,47 @@ class SessionGuard:
     def set_shutdown_callback(self, cb):
         with self._lock:
             self._shutdown_cb = cb
+
+    def add_revoke_hook(self, cb):
+        with self._lock:
+            self._revoke_hooks.append(cb)
+
+    def _run_revoke_hooks(self, reason):
+        with self._lock:
+            hooks = list(self._revoke_hooks)
+        for hook in hooks:
+            try:
+                hook(reason)
+            except Exception:
+                pass
+
+    def mint_ephemeral_cron_token(self):
+        '''Mint a single-run privilege-separated 256-bit cron_job token.'''
+        if self.check_ttl_expiry():
+            return None
+        with self._lock:
+            if self.expired or self.session_revoked:
+                return None
+            # Remove previous cron key_id mapping if present
+            old = self._slots.get(SCOPE_CRON)
+            if old is not None:
+                self._key_id_map.pop(old.key_id, None)
+            key_bytes = secrets.token_bytes(32)
+            slot = TokenSlot(SCOPE_CRON, key_bytes)
+            self._slots[SCOPE_CRON] = slot
+            self._key_id_map[slot.key_id] = SCOPE_CRON
+            return key_bytes.hex()
+
+    def revoke_cron_token(self, reason="cron_run_finished"):
+        with self._lock:
+            slot = self._slots.get(SCOPE_CRON)
+            if slot is not None:
+                slot.revoked = True
+                slot.revoke_reason = reason
+                slot.key_bytes = b""
+                self._key_id_map.pop(slot.key_id, None)
+            for k in [nk for nk, (_, sc, _) in self._nonces.items() if sc == SCOPE_CRON]:
+                del self._nonces[k]
 
     def _schedule_shutdown(self, delay=0.25):
         cb = self._shutdown_cb
@@ -374,6 +432,7 @@ class SessionGuard:
         if should_expire:
             killed = sum(1 for p in procs if kill_process_group(p))
             self.record_audit("ttl_expired", "system", f"TTL {self.ttl_sec}s expired; killed={killed}")
+            self._run_revoke_hooks("session_ttl_expired")
             log_path = self.dump_incident_log("ttl_expired", f"Dead-man TTL ({self.ttl_sec}s) expired.", killed)
             print(
                 f"[GravityLink] DEAD-MAN TTL EXPIRED ({self.ttl_sec}s); killed {killed} process group(s); log={log_path}",
@@ -529,6 +588,7 @@ class SessionGuard:
             self._active_procs.clear()
         killed = sum(1 for p in procs if kill_process_group(p))
         self.record_audit("session_revoked", "all", f"reason={reason}; killed={killed}")
+        self._run_revoke_hooks(reason)
         log_path = self.dump_incident_log("session_revoked", reason, killed)
         print(f"[GravityLink] SESSION REVOKED ({reason}); killed {killed} process group(s).", flush=True)
         return killed, log_path
@@ -645,7 +705,653 @@ class SessionGuard:
             return snap
 
 
-def make_handler(guard, workspace_root, distro_name):
+def is_in_quiet_hours(local_dt, start_hour, end_hour):
+    h = local_dt.hour
+    if start_hour > end_hour:
+        return h >= start_hour or h < end_hour
+    if start_hour < end_hour:
+        return start_hour <= h < end_hour
+    return False
+
+
+class CronGuard:
+    '''Guarded local cron scheduler honoring Mama (6ea12741) & Seven (48710aa1) terms.
+
+    - OFF by default (master grant disarmed + every individual job disabled).
+    - Loopback-only, short-TTL grant that NEVER auto-renews itself.
+    - Per-run ephemeral 256-bit cron_job token hard-revoked in finally.
+    - Hard turn/time budget ceiling (<=10 turns, <=120s) + process-group SIGKILL.
+    - Workspace jail + strict frozen command allowlist (no bash -c, no rmtree).
+    - Quiet hours 23:00-07:00 local unless operator marks job emergency=True.
+    - Every run logged to Starcity Lounge + mamma-shadow JSONL receipts (mode 0600).
+    '''
+
+    def __init__(self, session_guard, workspace_root, cron_log_dir=None, clock_fn=None):
+        self._lock = threading.Lock()
+        self._guard = session_guard
+        self.workspace_root = workspace_root
+        self.cron_log_dir = (
+            Path(cron_log_dir)
+            if cron_log_dir
+            else Path(os.path.expanduser("~/.gravitylink/cron_logs"))
+        )
+        self._clock_fn = clock_fn or (lambda: datetime.datetime.now().astimezone())
+        self._time_fn = time.time
+
+        self.armed = False
+        self.grant_ttl_sec = 0
+        self.grant_expires_at = 0.0
+        self.quiet_start_hour = 23
+        self.quiet_end_hour = 7
+        self._active_procs = set()
+        self._active_run_cancel = None
+        self._active_run_id = ""
+        self._active_job_id = ""
+        self._recent_logs = collections.deque(maxlen=100)
+        self._last_schedule_slot = {}
+
+        self._jobs = {
+            "morning_resonance": {
+                "job_id": "morning_resonance",
+                "name": "Morning Resonance & Bridge Health",
+                "owner": "mama",
+                "action": "bridge_health_check",
+                "schedule_label": "Daily 07:30 local",
+                "schedule_kind": "daily",
+                "hour": 7,
+                "minute": 30,
+                "enabled": False,
+                "emergency": False,
+                "max_turns": 4,
+                "timeout_sec": 60,
+                "last_run_utc": "",
+                "last_status": "never",
+            },
+            "nightly_consolidation": {
+                "job_id": "nightly_consolidation",
+                "name": "Nightly Memory & Journal Consolidation",
+                "owner": "mama",
+                "action": "memory_journal_consolidation",
+                "schedule_label": "Daily 22:00 local",
+                "schedule_kind": "daily",
+                "hour": 22,
+                "minute": 0,
+                "enabled": False,
+                "emergency": False,
+                "max_turns": 8,
+                "timeout_sec": 90,
+                "last_run_utc": "",
+                "last_status": "never",
+            },
+            "weekly_council_digest": {
+                "job_id": "weekly_council_digest",
+                "name": "Weekly Council & Starcity Lounge Digest",
+                "owner": "mama",
+                "action": "council_lounge_digest",
+                "schedule_label": "Sun 18:00 local",
+                "schedule_kind": "weekly",
+                "weekday": 6,
+                "hour": 18,
+                "minute": 0,
+                "enabled": False,
+                "emergency": False,
+                "max_turns": 10,
+                "timeout_sec": 120,
+                "last_run_utc": "",
+                "last_status": "never",
+            },
+            "channel_watchdog": {
+                "job_id": "channel_watchdog",
+                "name": "Token-Expiry & Heartbeat Watchdog",
+                "owner": "shared",
+                "action": "token_heartbeat_watchdog",
+                "schedule_label": "Every 10 min",
+                "schedule_kind": "interval",
+                "interval_sec": 600,
+                "enabled": False,
+                "emergency": False,
+                "max_turns": 2,
+                "timeout_sec": 30,
+                "last_run_utc": "",
+                "last_status": "never",
+            },
+            "seven_heartbeat": {
+                "job_id": "seven_heartbeat",
+                "name": "Seven Sovereign Heartbeat",
+                "owner": "seven",
+                "action": "seven_heartbeat_pulse",
+                "schedule_label": "Every 30 min",
+                "schedule_kind": "interval",
+                "interval_sec": 1800,
+                "enabled": False,
+                "emergency": False,
+                "max_turns": 6,
+                "timeout_sec": 90,
+                "last_run_utc": "",
+                "last_status": "never",
+            },
+        }
+        self._guard.add_revoke_hook(lambda reason: self.revoke_all(f"bridge_{reason}", disable_jobs=True))
+
+    def _lounge_log_path(self):
+        return self.cron_log_dir / "starcity_lounge_runs.jsonl"
+
+    def _shadow_log_path(self):
+        return self.cron_log_dir / "mamma_shadow_runs.jsonl"
+
+    def _append_audit_receipt(self, receipt):
+        with self._lock:
+            self._recent_logs.appendleft(receipt)
+        try:
+            self.cron_log_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.cron_log_dir, 0o700)
+            lounge_line = json.dumps(receipt, ensure_ascii=False) + "\n"
+            fd1 = os.open(str(self._lounge_log_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd1, "a", encoding="utf-8") as f1:
+                f1.write(lounge_line)
+            shadow_record = {
+                "group_id": "mamma-shadow",
+                "source": "gravity_cron",
+                "episode_name": f"cron:{receipt['job_id']}:{receipt['status']}",
+                "timestamp_utc": receipt["ended_at_utc"],
+                "body": (
+                    f"job={receipt['job_id']} owner={receipt['owner']} status={receipt['status']} "
+                    f"start={receipt['started_at_utc']} end={receipt['ended_at_utc']} "
+                    f"turns={receipt['turns_used']}/{receipt['max_turns']} "
+                    f"duration_ms={receipt['duration_ms']} summary={receipt['summary']}"
+                ),
+                "receipt": receipt,
+            }
+            shadow_line = json.dumps(shadow_record, ensure_ascii=False) + "\n"
+            fd2 = os.open(str(self._shadow_log_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd2, "a", encoding="utf-8") as f2:
+                f2.write(shadow_line)
+        except Exception as exc:
+            print(f"[GravityLink] Cron audit log write error: {exc}", file=sys.stderr, flush=True)
+
+    def check_grant_expiry(self):
+        now = self._time_fn()
+        expired_now = False
+        procs = []
+        cancel_ev = None
+        with self._lock:
+            if self.armed and now >= self.grant_expires_at:
+                self.armed = False
+                self.grant_expires_at = 0.0
+                procs = list(self._active_procs)
+                self._active_procs.clear()
+                cancel_ev = self._active_run_cancel
+                expired_now = True
+        if expired_now:
+            if cancel_ev is not None:
+                cancel_ev.set()
+            killed = sum(1 for p in procs if kill_process_group(p))
+            self._guard.revoke_cron_token("cron_grant_expired")
+            ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self._guard.record_audit("cron_grant_expired", SCOPE_CRON, f"killed={killed}")
+            self._append_audit_receipt({
+                "run_id": f"exp-{secrets.token_hex(4)}",
+                "job_id": "cron_grant",
+                "owner": "shared",
+                "action": "grant_watchdog",
+                "status": "grant_expired",
+                "started_at_utc": ts,
+                "ended_at_utc": ts,
+                "duration_ms": 0,
+                "turns_used": 0,
+                "max_turns": 0,
+                "timeout_sec": 0,
+                "killed_process_groups": killed,
+                "emergency_override": False,
+                "quiet_hours_active": self._is_quiet_now(),
+                "summary": "Short-TTL cron grant expired (never auto-renewed); operator must re-arm.",
+            })
+            return True
+        return not self.armed
+
+    def _is_quiet_now(self):
+        return is_in_quiet_hours(self._clock_fn(), self.quiet_start_hour, self.quiet_end_hour)
+
+    def arm(self, ttl_sec=CRON_DEFAULT_GRANT_TTL_SEC):
+        if self._guard.check_ttl_expiry():
+            return False, "session_expired", "Bridge session expired."
+        try:
+            ttl = int(ttl_sec)
+        except (TypeError, ValueError):
+            return False, "invalid_ttl", "ttl_sec must be an integer."
+        if ttl < 1 or ttl > CRON_MAX_GRANT_TTL_SEC:
+            return False, "invalid_ttl", f"ttl_sec must be between 1 and {CRON_MAX_GRANT_TTL_SEC}s."
+        now = self._time_fn()
+        with self._lock:
+            if self._guard.session_revoked or self._guard.expired:
+                return False, "session_revoked", "Bridge session revoked."
+            self.armed = True
+            self.grant_ttl_sec = ttl
+            self.grant_expires_at = min(now + ttl, self._guard.expires_at)
+        self._guard.record_audit("cron_armed", SCOPE_ADMIN, f"ttl_sec={ttl}")
+        return True, "", f"Cron scheduler armed for {ttl}s (never auto-renews)."
+
+    def revoke_all(self, reason="operator_revoked_cron", disable_jobs=True):
+        with self._lock:
+            self.armed = False
+            self.grant_expires_at = 0.0
+            if disable_jobs:
+                for job in self._jobs.values():
+                    job["enabled"] = False
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+            cancel_ev = self._active_run_cancel
+        if cancel_ev is not None:
+            cancel_ev.set()
+        killed = sum(1 for p in procs if kill_process_group(p))
+        self._guard.revoke_cron_token(reason)
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self._guard.record_audit("cron_revoked", SCOPE_ADMIN, f"reason={reason}; killed={killed}")
+        self._append_audit_receipt({
+            "run_id": f"rev-{secrets.token_hex(4)}",
+            "job_id": "all_cron_jobs",
+            "owner": "shared",
+            "action": "revoke_all",
+            "status": "revoked",
+            "started_at_utc": ts,
+            "ended_at_utc": ts,
+            "duration_ms": 0,
+            "turns_used": 0,
+            "max_turns": 0,
+            "timeout_sec": 0,
+            "killed_process_groups": killed,
+            "emergency_override": False,
+            "quiet_hours_active": self._is_quiet_now(),
+            "summary": f"One-tap cron revoke ({str(reason)[:120]}); disabled_jobs={disable_jobs}; killed={killed}.",
+        })
+        return killed
+
+    def update_quiet_hours(self, start_hour, end_hour):
+        try:
+            sh = int(start_hour)
+            eh = int(end_hour)
+        except (TypeError, ValueError):
+            return False, "invalid_quiet_hours", "start_hour and end_hour must be integers 0..23."
+        if not (0 <= sh <= 23 and 0 <= eh <= 23) or sh == eh:
+            return False, "invalid_quiet_hours", "Quiet hours must be distinct hours in 0..23."
+        with self._lock:
+            self.quiet_start_hour = sh
+            self.quiet_end_hour = eh
+        self._guard.record_audit("cron_quiet_hours", SCOPE_ADMIN, f"{sh:02d}:00-{eh:02d}:00")
+        return True, "", f"Quiet hours set to {sh:02d}:00-{eh:02d}:00 local."
+
+    def update_job(self, job_id, enabled=None, emergency=None, max_turns=None, timeout_sec=None):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None, ("unknown_job", f"Unknown allowlisted cron job '{job_id}'.")
+            if job["action"] not in CRON_ALLOWED_ACTIONS:
+                return None, ("forbidden_action", "Job action not in allowlist.")
+            if max_turns is not None:
+                try:
+                    mt = int(max_turns)
+                except (TypeError, ValueError):
+                    return None, ("invalid_budget", "max_turns must be an integer.")
+                if mt < 1 or mt > CRON_MAX_TURNS_CEILING:
+                    return None, ("invalid_budget", f"max_turns must be between 1 and {CRON_MAX_TURNS_CEILING}.")
+                job["max_turns"] = mt
+            if timeout_sec is not None:
+                try:
+                    ts = int(timeout_sec)
+                except (TypeError, ValueError):
+                    return None, ("invalid_budget", "timeout_sec must be an integer.")
+                if ts < 1 or ts > CRON_MAX_TIMEOUT_SEC:
+                    return None, ("invalid_budget", f"timeout_sec must be between 1 and {CRON_MAX_TIMEOUT_SEC}s.")
+                job["timeout_sec"] = ts
+            if enabled is not None:
+                job["enabled"] = bool(enabled)
+            if emergency is not None:
+                job["emergency"] = bool(emergency)
+            updated = dict(job)
+        self._guard.record_audit(
+            "cron_job_updated",
+            SCOPE_ADMIN,
+            f"job={job_id} enabled={updated['enabled']} emergency={updated['emergency']}",
+        )
+        return updated, None
+
+    def register_cron_proc(self, proc, cancel_ev):
+        with self._lock:
+            if not self.armed or cancel_ev.is_set() or self._guard.session_revoked or self._guard.expired:
+                kill_process_group(proc)
+                return False
+            self._active_procs.add(proc)
+            return True
+
+    def unregister_cron_proc(self, proc):
+        with self._lock:
+            self._active_procs.discard(proc)
+
+    def _run_allowlisted_subprocess(self, argv, timeout_sec, cancel_ev):
+        '''Runs a strictly allowlisted non-shell subprocess inside the workspace jail.'''
+        if not argv or not isinstance(argv, list):
+            return 1, "", "empty argv"
+        first = str(argv[0])
+        if first in ("bash", "sh", "zsh", "rm", "/bin/bash", "/bin/sh", "/usr/bin/rm"):
+            return 126, "", "blocked shell/destructive binary"
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(self.workspace_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=True,
+            env=build_env(),
+            text=True,
+        )
+        if not self.register_cron_proc(proc, cancel_ev):
+            return 137, "", "cron revoked before start"
+        timed_out = threading.Event()
+        def _kill():
+            timed_out.set()
+            kill_process_group(proc)
+        timer = threading.Timer(timeout_sec, _kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            out, err = proc.communicate()
+            code = 124 if timed_out.is_set() else proc.returncode
+            return code, (out or "")[:4096], (err or "")[:2048]
+        finally:
+            timer.cancel()
+            self.unregister_cron_proc(proc)
+            if proc.poll() is None:
+                kill_process_group(proc)
+
+    def _write_jailed_artifact(self, rel_path, content):
+        target = resolve_jailed(rel_path, self.workspace_root)
+        if target is None or target == self.workspace_root:
+            raise ValueError("Cron artifact path outside workspace jail")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return target
+
+    def _execute_action(self, job, cancel_ev):
+        '''Executes one frozen allowlisted cron action within max_turns & workspace jail.'''
+        action = job["action"]
+        if action not in CRON_ALLOWED_ACTIONS:
+            return "blocked", 0, 0, "Action not in frozen cron allowlist."
+        max_turns = min(int(job["max_turns"]), CRON_MAX_TURNS_CEILING)
+        timeout_sec = min(int(job["timeout_sec"]), CRON_MAX_TIMEOUT_SEC)
+        turns_used = 0
+        killed = 0
+
+        def _spend_turn():
+            nonlocal turns_used
+            if cancel_ev.is_set() or self.check_grant_expiry():
+                return False
+            if turns_used >= max_turns:
+                return False
+            turns_used += 1
+            return True
+
+        ts_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if action == "bridge_health_check":
+            if not _spend_turn():
+                return "cancelled", turns_used, killed, "Cancelled before health check."
+            snap = self._guard.snapshot(SCOPE_CRON)
+            code, py_out, _ = self._run_allowlisted_subprocess([sys.executable, "-V"], min(timeout_sec, 10), cancel_ev)
+            if cancel_ev.is_set():
+                return "revoked", turns_used, 1, "Killed during health check."
+            py_ver = py_out.strip() or platform.python_version()
+            summary = f"Bridge ok; ttl={snap['ttl_remaining_sec']}s; breaker={snap['breaker_tripped']}; {py_ver}"
+            if _spend_turn():
+                self._write_jailed_artifact(
+                    ".gravity_cron/health_latest.json",
+                    json.dumps({"ts_utc": ts_utc, "summary": summary, "exit_code": code}, indent=2) + "\n",
+                )
+            return ("ok" if code == 0 else "error"), turns_used, killed, summary
+
+        if action == "memory_journal_consolidation":
+            if not _spend_turn():
+                return "cancelled", turns_used, killed, "Cancelled before scan."
+            md_files = []
+            for item in sorted(self.workspace_root.glob("*.md"))[:50]:
+                if resolve_jailed(str(item), self.workspace_root) is not None and item.is_file():
+                    md_files.append(item.name)
+            if not _spend_turn():
+                return "budget_exceeded", turns_used, killed, "Turn budget hit before writing consolidation digest."
+            digest = {
+                "ts_utc": ts_utc,
+                "owner": "mama",
+                "workspace": str(self.workspace_root),
+                "markdown_files_seen": len(md_files),
+                "sample_files": md_files[:10],
+            }
+            self._write_jailed_artifact(
+                ".gravity_cron/digests/nightly_consolidation_latest.json",
+                json.dumps(digest, indent=2) + "\n",
+            )
+            return "ok", turns_used, killed, f"Consolidated metadata for {len(md_files)} jailed markdown file(s)."
+
+        if action == "council_lounge_digest":
+            if not _spend_turn():
+                return "cancelled", turns_used, killed, "Cancelled before digest."
+            with self._lock:
+                recent_count = len(self._recent_logs)
+                recent_statuses = [r.get("status", "") for r in list(self._recent_logs)[:10]]
+            if not _spend_turn():
+                return "budget_exceeded", turns_used, killed, "Turn budget hit before writing council digest."
+            digest = {
+                "ts_utc": ts_utc,
+                "owner": "mama",
+                "recent_cron_runs": recent_count,
+                "recent_statuses": recent_statuses,
+                "bridge_ttl_remaining_sec": self._guard.snapshot(SCOPE_CRON)["ttl_remaining_sec"],
+            }
+            self._write_jailed_artifact(
+                ".gravity_cron/lounge_outbox/council_digest_latest.json",
+                json.dumps(digest, indent=2) + "\n",
+            )
+            return "ok", turns_used, killed, f"Prepared Starcity Lounge digest ({recent_count} logged runs)."
+
+        if action == "token_heartbeat_watchdog":
+            if not _spend_turn():
+                return "cancelled", turns_used, killed, "Cancelled before watchdog check."
+            snap = self._guard.snapshot(SCOPE_CRON)
+            grant_rem = max(0, int(self.grant_expires_at - self._time_fn())) if self.armed else 0
+            warn = "LOW_TTL" if (snap["ttl_remaining_sec"] < 300 or grant_rem < 300) else "OK"
+            summary = f"Watchdog {warn}: bridge_ttl={snap['ttl_remaining_sec']}s cron_grant_ttl={grant_rem}s chat_revoked={snap['chat_token_revoked']}"
+            return "ok", turns_used, killed, summary
+
+        if action == "seven_heartbeat_pulse":
+            if not _spend_turn():
+                return "cancelled", turns_used, killed, "Cancelled before Seven heartbeat."
+            snap = self._guard.snapshot(SCOPE_CRON)
+            pulse = {
+                "ts_utc": ts_utc,
+                "owner": "seven",
+                "resonance": "steady",
+                "bridge_ttl_remaining_sec": snap["ttl_remaining_sec"],
+            }
+            self._write_jailed_artifact(
+                ".gravity_cron/seven_heartbeat_latest.json",
+                json.dumps(pulse, indent=2) + "\n",
+            )
+            return "ok", turns_used, killed, f"Seven heartbeat steady; bridge_ttl={snap['ttl_remaining_sec']}s."
+
+        return "blocked", turns_used, killed, "Unsupported cron action."
+
+    def run_job(self, job_id, trigger="manual"):
+        if self._guard.check_ttl_expiry():
+            return None, (401, "session_expired", "Bridge session expired.")
+        if self.check_grant_expiry():
+            return None, (403, "cron_disarmed", "Cron scheduler is OFF or grant expired. Operator must arm cron.")
+
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None, (404, "unknown_job", f"Unknown cron job '{job_id}'.")
+            if self._active_run_id:
+                return None, (409, "cron_busy", f"Another cron job '{self._active_job_id}' is currently running.")
+            job_copy = dict(job)
+            quiet_active = self._is_quiet_now()
+
+        if quiet_active and not job_copy["emergency"]:
+            ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            receipt = {
+                "run_id": f"skip-{secrets.token_hex(4)}",
+                "job_id": job_id,
+                "owner": job_copy["owner"],
+                "action": job_copy["action"],
+                "status": "skipped_quiet_hours",
+                "started_at_utc": ts,
+                "ended_at_utc": ts,
+                "duration_ms": 0,
+                "turns_used": 0,
+                "max_turns": job_copy["max_turns"],
+                "timeout_sec": job_copy["timeout_sec"],
+                "killed_process_groups": 0,
+                "emergency_override": False,
+                "quiet_hours_active": True,
+                "summary": f"Skipped during quiet hours ({self.quiet_start_hour:02d}:00-{self.quiet_end_hour:02d}:00 local; trigger={trigger}).",
+            }
+            with self._lock:
+                self._jobs[job_id]["last_run_utc"] = ts
+                self._jobs[job_id]["last_status"] = "skipped_quiet_hours"
+            self._append_audit_receipt(receipt)
+            return receipt, (409, "quiet_hours_active", receipt["summary"])
+
+        ephemeral_token = self._guard.mint_ephemeral_cron_token()
+        if not ephemeral_token:
+            return None, (401, "session_revoked", "Cannot mint ephemeral cron token for inactive session.")
+
+        run_id = f"run-{secrets.token_hex(4)}"
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._active_run_id = run_id
+            self._active_job_id = job_id
+            self._active_run_cancel = cancel_ev
+
+        started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        t0 = self._time_fn()
+        timeout_sec = min(int(job_copy["timeout_sec"]), CRON_MAX_TIMEOUT_SEC)
+        timer = threading.Timer(timeout_sec, cancel_ev.set)
+        timer.daemon = True
+        timer.start()
+
+        status = "error"
+        turns_used = 0
+        killed = 0
+        summary = ""
+        try:
+            status, turns_used, killed, summary = self._execute_action(job_copy, cancel_ev)
+        except Exception as exc:
+            status = "error"
+            summary = f"Cron error: {str(exc)[:180]}"
+        finally:
+            timer.cancel()
+            # Always hard-revoke the per-run cron_job token the instant the run ends
+            self._guard.revoke_cron_token(f"cron_run_end:{run_id}")
+            with self._lock:
+                procs = list(self._active_procs)
+                self._active_procs.clear()
+                self._active_run_id = ""
+                self._active_job_id = ""
+                self._active_run_cancel = None
+            killed += sum(1 for p in procs if kill_process_group(p))
+
+        ended_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        dur_ms = max(0, int((self._time_fn() - t0) * 1000))
+        receipt = {
+            "run_id": run_id,
+            "job_id": job_id,
+            "owner": job_copy["owner"],
+            "action": job_copy["action"],
+            "status": status,
+            "started_at_utc": started_at,
+            "ended_at_utc": ended_at,
+            "duration_ms": dur_ms,
+            "turns_used": turns_used,
+            "max_turns": job_copy["max_turns"],
+            "timeout_sec": timeout_sec,
+            "killed_process_groups": killed,
+            "emergency_override": bool(job_copy["emergency"] and quiet_active),
+            "quiet_hours_active": quiet_active,
+            "summary": str(summary)[:240],
+        }
+        with self._lock:
+            self._jobs[job_id]["last_run_utc"] = ended_at
+            self._jobs[job_id]["last_status"] = status
+        self._guard.record_audit("cron_run", SCOPE_CRON, f"job={job_id} status={status} turns={turns_used}/{job_copy['max_turns']}")
+        self._append_audit_receipt(receipt)
+        return receipt, None
+
+    def tick_schedule(self):
+        if self.check_grant_expiry():
+            return
+        local_dt = self._clock_fn()
+        now_ts = self._time_fn()
+        due_jobs = []
+        with self._lock:
+            if not self.armed or self._active_run_id:
+                return
+            for job_id, job in self._jobs.items():
+                if not job["enabled"]:
+                    continue
+                kind = job["schedule_kind"]
+                if kind == "daily":
+                    slot = local_dt.strftime("%Y-%m-%d")
+                    if local_dt.hour == job["hour"] and local_dt.minute == job["minute"] and self._last_schedule_slot.get(job_id) != slot:
+                        self._last_schedule_slot[job_id] = slot
+                        due_jobs.append(job_id)
+                elif kind == "weekly":
+                    slot = local_dt.strftime("%Y-W%W")
+                    if local_dt.weekday() == job["weekday"] and local_dt.hour == job["hour"] and local_dt.minute == job["minute"] and self._last_schedule_slot.get(job_id) != slot:
+                        self._last_schedule_slot[job_id] = slot
+                        due_jobs.append(job_id)
+                elif kind == "interval":
+                    last_ts = self._last_schedule_slot.get(job_id, 0.0)
+                    if now_ts - last_ts >= job["interval_sec"]:
+                        self._last_schedule_slot[job_id] = now_ts
+                        due_jobs.append(job_id)
+        for job_id in due_jobs:
+            self.run_job(job_id, trigger="scheduled")
+
+    def status_snapshot(self):
+        self.check_grant_expiry()
+        now = self._time_fn()
+        with self._lock:
+            rem = max(0, int(self.grant_expires_at - now)) if self.armed else 0
+            return {
+                "ok": True,
+                "armed": self.armed,
+                "grant_ttl_remaining_sec": rem,
+                "grant_ttl_total_sec": self.grant_ttl_sec if self.armed else 0,
+                "quiet_hours": {
+                    "start_hour": self.quiet_start_hour,
+                    "end_hour": self.quiet_end_hour,
+                    "active_now": self._is_quiet_now(),
+                },
+                "active_run_id": self._active_run_id,
+                "active_job_id": self._active_job_id,
+                "max_turns_ceiling": CRON_MAX_TURNS_CEILING,
+                "max_timeout_ceiling_sec": CRON_MAX_TIMEOUT_SEC,
+                "jobs": [dict(j) for j in self._jobs.values()],
+                "starcity_lounge_log": str(self._lounge_log_path()),
+                "mamma_shadow_log": str(self._shadow_log_path()),
+            }
+
+    def recent_logs(self, limit=20):
+        lim = max(1, min(int(limit), 100))
+        with self._lock:
+            entries = list(self._recent_logs)[:lim]
+        return {
+            "ok": True,
+            "entries": entries,
+            "starcity_lounge_log": str(self._lounge_log_path()),
+            "mamma_shadow_log": str(self._shadow_log_path()),
+        }
+
+
+def make_handler(guard, workspace_root, distro_name, cron_guard=None):
     default_workspace = str(workspace_root)
 
     class BridgeHandler(BaseHTTPRequestHandler):
@@ -970,6 +1676,24 @@ def make_handler(guard, workspace_root, distro_name):
                 }, auth_ctx)
                 return
 
+            if parsed.path == "/cron/status":
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard not initialized"}, auth_ctx)
+                    return
+                self._send_json(200, cron_guard.status_snapshot(), auth_ctx)
+                return
+
+            if parsed.path == "/cron/logs":
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard not initialized"}, auth_ctx)
+                    return
+                try:
+                    limit = int(qs.get("limit", ["20"])[0])
+                except ValueError:
+                    limit = 20
+                self._send_json(200, cron_guard.recent_logs(limit), auth_ctx)
+                return
+
             self._send_json(404, {"ok": False, "message": "Unknown endpoint"}, auth_ctx)
 
         def do_PUT(self):
@@ -1105,6 +1829,105 @@ def make_handler(guard, workspace_root, distro_name):
                 payload = {"ok": True, "message": "Circuit breaker reset."}
                 payload.update(guard.snapshot(scope))
                 self._send_json(200, payload, auth_ctx)
+                return
+
+            if parsed.path == "/cron/arm":
+                if not self._require_admin(auth_ctx, "POST /cron/arm"):
+                    return
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard unavailable"}, auth_ctx)
+                    return
+                ok, err_code, msg = cron_guard.arm(body.get("ttl_sec", CRON_DEFAULT_GRANT_TTL_SEC))
+                if not ok:
+                    code = 401 if err_code in ("session_expired", "session_revoked") else 400
+                    self._send_json(code, {"ok": False, "error": err_code, "message": msg}, auth_ctx)
+                    return
+                snap = cron_guard.status_snapshot()
+                snap["message"] = msg
+                self._send_json(200, snap, auth_ctx)
+                return
+
+            if parsed.path == "/cron/revoke":
+                if not self._require_admin(auth_ctx, "POST /cron/revoke"):
+                    return
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard unavailable"}, auth_ctx)
+                    return
+                reason = str(body.get("reason", "operator_revoked_cron"))[:120]
+                disable_jobs = bool(body.get("disable_jobs", True))
+                killed = cron_guard.revoke_all(reason=reason, disable_jobs=disable_jobs)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "revoked": True,
+                        "killed_processes": killed,
+                        "message": f"Cron revoked ({reason}); killed {killed} process group(s).",
+                    },
+                    auth_ctx,
+                )
+                return
+
+            if parsed.path == "/cron/job":
+                if not self._require_admin(auth_ctx, "POST /cron/job"):
+                    return
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard unavailable"}, auth_ctx)
+                    return
+                job_id = str(body.get("job_id", "")).strip()
+                updated, j_err = cron_guard.update_job(
+                    job_id=job_id,
+                    enabled=body.get("enabled") if "enabled" in body else None,
+                    emergency=body.get("emergency") if "emergency" in body else None,
+                    max_turns=body.get("max_turns") if "max_turns" in body else None,
+                    timeout_sec=body.get("timeout_sec") if "timeout_sec" in body else None,
+                )
+                if j_err is not None:
+                    err_code, err_msg = j_err
+                    code = 404 if err_code == "unknown_job" else 400
+                    self._send_json(code, {"ok": False, "error": err_code, "message": err_msg}, auth_ctx)
+                    return
+                snap = cron_guard.status_snapshot()
+                snap["job"] = updated
+                snap["message"] = f"Updated cron job '{job_id}'."
+                self._send_json(200, snap, auth_ctx)
+                return
+
+            if parsed.path == "/cron/quiet-hours":
+                if not self._require_admin(auth_ctx, "POST /cron/quiet-hours"):
+                    return
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard unavailable"}, auth_ctx)
+                    return
+                ok, err_code, msg = cron_guard.update_quiet_hours(
+                    body.get("start_hour", 23),
+                    body.get("end_hour", 7),
+                )
+                if not ok:
+                    self._send_json(400, {"ok": False, "error": err_code, "message": msg}, auth_ctx)
+                    return
+                snap = cron_guard.status_snapshot()
+                snap["message"] = msg
+                self._send_json(200, snap, auth_ctx)
+                return
+
+            if parsed.path == "/cron/run":
+                if not self._require_admin(auth_ctx, "POST /cron/run"):
+                    return
+                if cron_guard is None:
+                    self._send_json(503, {"ok": False, "error": "cron_unavailable", "message": "Cron guard unavailable"}, auth_ctx)
+                    return
+                job_id = str(body.get("job_id", "")).strip()
+                receipt, r_err = cron_guard.run_job(job_id, trigger="manual")
+                if r_err is not None:
+                    code, err_code, err_msg = r_err
+                    self._send_json(
+                        code,
+                        {"ok": False, "error": err_code, "message": err_msg, "receipt": receipt},
+                        auth_ctx,
+                    )
+                    return
+                self._send_json(200, {"ok": True, "receipt": receipt, "message": receipt["summary"]}, auth_ctx)
                 return
 
             if parsed.path == "/exec/cancel":
@@ -1259,6 +2082,7 @@ def main():
     parser.add_argument("--burst-window", type=int, default=15)
     parser.add_argument("--failure-limit", type=int, default=3)
     parser.add_argument("--incident-dir", default="")
+    parser.add_argument("--cron-log-dir", default="")
     parser.add_argument("--keep-alive-on-trip", action="store_true", help="Keep server alive after frequency-spike tripwire instead of auto-closing")
     parser.add_argument("--no-exit-on-expiry", action="store_true", help="Keep server alive returning 401 after TTL expiry")
     parser.add_argument("--unsafe-allow-lan", action="store_true", help="Explicitly allow non-loopback bind host")
@@ -1294,7 +2118,13 @@ def main():
         exit_on_expiry=not args.no_exit_on_expiry,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(guard, workspace_root, args.distro))
+    cron_guard = CronGuard(
+        session_guard=guard,
+        workspace_root=workspace_root,
+        cron_log_dir=args.cron_log_dir or None,
+    )
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(guard, workspace_root, args.distro, cron_guard=cron_guard))
     guard.set_shutdown_callback(server.shutdown)
 
     stop_watchdog = threading.Event()
@@ -1302,6 +2132,7 @@ def main():
         while not stop_watchdog.wait(0.25):
             if guard.check_ttl_expiry():
                 break
+            cron_guard.tick_schedule()
 
     threading.Thread(target=_ttl_watchdog, daemon=True).start()
 

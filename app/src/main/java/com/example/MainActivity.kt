@@ -88,6 +88,9 @@ fun GravityLinkApp(
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val bridgeSessionToken by viewModel.bridgeSessionToken.collectAsStateWithLifecycle()
     val connectionStatus by viewModel.connectionStatus.collectAsStateWithLifecycle()
+    val cronStatus by viewModel.cronStatus.collectAsStateWithLifecycle()
+    val cronLogs by viewModel.cronLogs.collectAsStateWithLifecycle()
+    val isCronBusy by viewModel.isCronBusy.collectAsStateWithLifecycle()
     val agentSession = rememberAgentSession(viewModel)
     val currentCwd by viewModel.currentCwd.collectAsStateWithLifecycle()
     val agentMessages by viewModel.agentMessages.collectAsStateWithLifecycle()
@@ -202,6 +205,15 @@ fun GravityLinkApp(
                             onDeleteProfile = viewModel::deleteProfile,
                             onShowMessage = viewModel::showMessage,
                             onOpenAgentTab = { navigateTo(GravityDestination.AGENT) },
+                            cronStatus = cronStatus,
+                            cronLogs = cronLogs,
+                            isCronBusy = isCronBusy,
+                            onArmCron = { viewModel.armCron(1200) },
+                            onRevokeAllCron = { viewModel.revokeAllCron("operator_one_tap_revoke") },
+                            onToggleCronJob = viewModel::toggleCronJob,
+                            onToggleCronEmergency = viewModel::toggleCronJobEmergency,
+                            onRunCronJob = viewModel::runCronJobNow,
+                            onRefreshCron = viewModel::refreshCron,
                             agentGatewayPanel = {
                                 agentSession.Panel(onShowMessage = viewModel::showMessage)
                             }
