@@ -204,7 +204,7 @@ def run_suite(script_path: Path):
 
             # 2b. Valid admin_cli & chat_read health probes report accurate scopes & TTL
             st, h_admin = bridge_request("GET", "/health", port=port, token=admin_token)
-            assert st == 200 and h_admin["token_scope"] == "admin_cli" and h_admin["ttl_remaining_sec"] > 0, (st, h_admin)
+            assert st == 200 and h_admin["token_scope"] == "admin_cli" and h_admin["ttl_total_sec"] == 0 and h_admin["ttl_remaining_sec"] == -1, (st, h_admin)
 
             st, h_chat = bridge_request("GET", "/health", port=port, token=chat_token)
             assert st == 200 and h_chat["token_scope"] == "chat_read", (st, h_chat)

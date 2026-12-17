@@ -35,7 +35,7 @@ object BridgeScriptGenerator {
         val distro = sanitizeShellToken(profile.distroName)
         val workspace = sanitizePath(profile.workspacePath)
         val port = profile.port.coerceIn(1, 65535)
-        return "proot-distro login $distro -- bash -lc \"umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 1200\""
+        return "proot-distro login $distro -- bash -lc \"umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 0\""
     }
 
     fun oneLineInsideUbuntuStartCommand(profile: ConnectionProfile): String {
@@ -43,7 +43,7 @@ object BridgeScriptGenerator {
         val distro = sanitizeShellToken(profile.distroName)
         val workspace = sanitizePath(profile.workspacePath)
         val port = profile.port.coerceIn(1, 65535)
-        return "umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 1200"
+        return "umask 077 && echo '$encoded' | base64 -d > ~/.agy_bridge.py && chmod 700 ~/.agy_bridge.py && mkdir -p '$workspace' && python3 ~/.agy_bridge.py --host 127.0.0.1 --port $port --workspace '$workspace' --distro '$distro' --ttl-sec 0"
     }
 
     private fun sanitizeShellToken(input: String): String =
@@ -278,8 +278,8 @@ class SessionGuard:
         }
         self._revoke_hooks = []
         self.created_at = time.time()
-        self.ttl_sec = max(1, int(ttl_sec))
-        self.expires_at = self.created_at + self.ttl_sec
+        self.ttl_sec = max(0, int(ttl_sec))
+        self.expires_at = (self.created_at + self.ttl_sec) if self.ttl_sec > 0 else 0.0
         self.expired = False
         self.session_revoked = False
         self.revoke_reason = ""
@@ -415,6 +415,8 @@ class SessionGuard:
             self._recent_turns.popleft()
 
     def check_ttl_expiry(self):
+        if self.ttl_sec <= 0:
+            return False
         now = time.time()
         should_expire = False
         with self._lock:
@@ -679,7 +681,7 @@ class SessionGuard:
 
     def _snapshot_locked(self, now):
         self._prune_turns_locked(now)
-        remaining = max(0, int(self.expires_at - now))
+        remaining = max(0, int(self.expires_at - now)) if self.ttl_sec > 0 else -1
         return {
             "ttl_remaining_sec": remaining,
             "ttl_total_sec": self.ttl_sec,
@@ -928,7 +930,7 @@ class CronGuard:
                 return False, "session_revoked", "Bridge session revoked."
             self.armed = True
             self.grant_ttl_sec = ttl
-            self.grant_expires_at = min(now + ttl, self._guard.expires_at)
+            self.grant_expires_at = min(now + ttl, self._guard.expires_at) if self._guard.ttl_sec > 0 else (now + ttl)
         self._guard.record_audit("cron_armed", SCOPE_ADMIN, f"ttl_sec={ttl}")
         return True, "", f"Cron scheduler armed for {ttl}s (never auto-renews)."
 
@@ -2111,7 +2113,7 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--workspace", default="/root/workspace")
     parser.add_argument("--distro", default="ubuntu")
-    parser.add_argument("--ttl-sec", type=int, default=1200, help="Dead-man session TTL in seconds (default 20m)")
+    parser.add_argument("--ttl-sec", type=int, default=0, help="Optional session TTL in seconds (0 = manual kill switch only)")
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--burst-limit", type=int, default=5)
     parser.add_argument("--burst-window", type=int, default=15)

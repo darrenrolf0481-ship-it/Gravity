@@ -34,7 +34,7 @@ assert bad.returncode == 1 and bad_json["status"] == 401 and bad_json["error"] =
 # 2. Bridged chat_read token: read/chat allowed, shell/writes/admin physically blocked (403)
 chat_status = call("status", port=port, token=chat_token)
 assert chat_status["ok"] and chat_status["result"]["tokenScope"] == "chat_read", chat_status
-assert chat_status["result"]["ttlRemainingSec"] > 0, chat_status
+assert chat_status["result"]["ttlRemainingSec"] == -1, chat_status
 assert admin_token not in json.dumps(chat_status)
 assert chat_token not in json.dumps(chat_status)
 if os.environ.get("GRAVITY_BRIDGE_TOKEN"):

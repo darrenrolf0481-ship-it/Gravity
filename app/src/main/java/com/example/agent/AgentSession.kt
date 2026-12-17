@@ -47,7 +47,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import com.example.ui.GravityViewModel
+import java.util.WeakHashMap
 import com.example.ui.components.StatusPill
 import com.example.ui.components.copyToClipboard
 import com.example.ui.theme.CodeSmallTextStyle
@@ -61,15 +63,20 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 
+private val activeGravitySessions = WeakHashMap<GravityViewModel, AgentSession>()
+
 @Composable
 internal fun rememberAgentSession(vm: GravityViewModel): AgentSession {
     val context = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    val session = remember(vm) { AgentSession(context, vm, scope) }
-    DisposableEffect(session) {
-        onDispose { session.disable("workspace_disposed") }
+    return remember(vm) {
+        synchronized(activeGravitySessions) {
+            activeGravitySessions.getOrPut(vm) {
+                val created = AgentSession(context, vm, vm.viewModelScope)
+                vm.addCloseable(java.io.Closeable { created.disable("viewmodel_cleared") })
+                created
+            }
+        }
     }
-    return session
 }
 
 internal class AgentSession(
@@ -259,7 +266,7 @@ internal class AgentSession(
                 }
 
                 Text(
-                    text = "Hardened loopback gateway (127.0.0.1, mutual HMAC-SHA256) with privilege-separated tokens, hard 401 middleware revocation, and a 20m dead-man TTL.",
+                    text = "Hardened loopback gateway (127.0.0.1, mutual HMAC-SHA256) with privilege-separated tokens, hard 401 middleware revocation, and manual kill switch (no auto-disconnect).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -320,7 +327,11 @@ internal class AgentSession(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = "TTL %02d:%02d • %d/%d".format(mins, secs, breakerState.turnsUsed, breakerState.maxTurns),
+                                    text = if (ttlRemaining < 0L) {
+                                        "Manual Kill • %d/%d".format(breakerState.turnsUsed, breakerState.maxTurns)
+                                    } else {
+                                        "TTL %02d:%02d • %d/%d".format(mins, secs, breakerState.turnsUsed, breakerState.maxTurns)
+                                    },
                                     style = CodeSmallTextStyle,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

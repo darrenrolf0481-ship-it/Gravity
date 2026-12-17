@@ -106,7 +106,7 @@ class AgentGatewayIntegrationTest {
         val ubuntuCmd = BridgeScriptGenerator.oneLineInsideUbuntuStartCommand(profile)
         listOf(termuxCmd, ubuntuCmd).forEach { cmd ->
             assertTrue("Must bind 127.0.0.1", cmd.contains("--host 127.0.0.1"))
-            assertTrue("Must configure dead-man TTL", cmd.contains("--ttl-sec 1200"))
+            assertTrue("Must configure manual-kill-only default TTL", cmd.contains("--ttl-sec 0"))
             assertFalse("Must never bind 0.0.0.0", cmd.contains("0.0.0.0"))
             assertFalse("Must never pass --token on CLI", cmd.contains("--token"))
             assertFalse("Must never embed authToken in command", cmd.contains("should-never-appear-in-cmd"))
